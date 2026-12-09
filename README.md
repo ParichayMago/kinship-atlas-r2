@@ -106,6 +106,106 @@ there. A choice is never final:
   shows the tree as the file has it. Sources that were added to the line-up
   itself are kept (see [Sources](#sources)).
 
+### Comparing two households
+
+**Compare Households** (Alt+H), under the cards, sets two records of the
+line-up side by side in a window of its own, to read and put away again with
+Escape. Each record has a column, headed by its name, years and record ID, in
+the order of the cards. Down the columns are:
+
+- **Parents** and **Siblings**, eldest first, each as the relatives panel
+  shows them: name, year and record ID, with the relationship underneath.
+- **Life events**: the birth date, birthplace, death date and place of death,
+  as far as the file records them.
+- **Sources**: the sources each record has, earliest first (see below).
+
+What the two records have in common shares a row, so that it can be read
+straight across. What only one of them has is a row with a dash on the other
+side. The last column says what to make of each row:
+
+- "= Same record": one record is the parent or sibling of both.
+- "= Each other": the two records are each other's sibling.
+- "≈ Same name": two different records with one name, whose birth years do
+  not disagree (the same year, or none recorded for one or both). They may be
+  one person entered twice; the viewer does not say that they are. A namesake
+  born in another year is someone else, and is not paired.
+- "= Same", "≈ Same year" or "≠ Different" for a date or a place that both
+  records have. "12 Jan 1850" and "about 1850" are the same year; places are
+  the same whatever the capitals.
+- "≠ Only I5": only that record has it.
+
+The "≠" rows are the differences. They are tinted and their last column is in
+bold, and the line above the columns counts them: "3 differences", or "7
+differences · 2 close matches · 1 the same". A section in which neither
+record has anything says "None for either".
+
+The first line of the window says in a sentence what tells the two records
+apart, the surest things first:
+
+- that one is the other's relative: "each is the other's sister", "I4 is
+  I1's mother";
+- that their births disagree: "born 54 years apart (1850 and 1904)" when
+  each date names a year ("c. 1850" for an approximate one), and "different
+  birth dates" otherwise;
+- where the households disagree: "different mothers", "different parents",
+  "different siblings", or "some different siblings" when they have others in
+  common;
+- where the other life events disagree: "born in different places", "died 8
+  years apart (1912 and 1920)", "died in different places";
+- what one record has more of, "I1 has another sibling", and what only one
+  has any of at all: "only I5 has parents on record", "only I1 has a birthplace and
+  a death on record".
+
+It is made from the "≠" rows, and from "= Each other", which is no
+difference between the households but shows that the two are two people. A
+close match is not in it, and neither are the sources, which are not
+compared. It stays on one line; when there is
+more than fits, it is cut short and pointing at it shows the rest. Two
+records with no such row get "Nothing on record here tells them apart".
+
+In the example tree, marking the elder Ada and pressing **Compare Households**
+shows "What tells them apart: born 54 years apart (1850 and 1904); only I5
+has parents on record" above "Ada Moss b. 1850 (I1)" beside "Ada Moss b. 1904
+(I5)". The younger
+Ada's father Robin Moss and mother Clara Lane are a row each with a dash on
+the elder's side, "≠ Only I5"; neither has siblings; and their birth dates,
+1850 and 1904, share a row marked "≠ Different".
+
+The sources are listed, not compared. A source is attached to one record and
+says nothing about the other, so each is a row to itself, in the column of the
+record it is attached to, with the other column left blank: the year, the note
+underneath, and "Attached to I1" at the end of the row. With the 1851 census
+attached to the elder Ada and the 1911 census to the younger, the 1851 row is
+under "Ada Moss b. 1850 (I1)" and the 1911 row under "Ada Moss b. 1904 (I5)".
+Two sources never share a row, even when the same year and note have been
+attached to both records, and a source is never counted as a difference.
+Pointing at a row shows its note in full and the record it is attached to.
+
+They are the sources the record's card counts. A source added to the line-up
+itself (see [Sources](#sources)) is under neither record while the line-up is
+undecided, and under the record chosen once there is one.
+
+With more than two records lined up, the first two cards are compared to
+begin with, and **Compare** and **with** above the columns pick any other
+two; the first line follows them. Picking the record that is already on the other side swaps them. A
+record that is no longer in the file cannot be compared, and the button waits
+for two that are.
+
+To check a parent or a sibling in the tree, click them in the comparison.
+That person opens, with their own chart and relatives, and the comparison is
+put away so that the tree can be seen. From the keyboard, move to the person
+with the arrow keys (Left and Right move between the two records' columns)
+and press Enter. Pointing at a person says who a click will open. Dates,
+places and sources are not links. Go back to the person you came from and
+press **Compare Households** again, and it opens on the two records it was
+left on, until the line-up is discarded or the viewer is closed.
+
+Like **Relatives** on a card, the comparison is of each record's own
+household whatever has been chosen, and says so when a choice has changed
+them in the tree. Reading it, and following a relative from it, changes
+nothing in the line-up: sources are attached and removed from the cards, as
+before.
+
 ### Records that cannot be the person
 
 A record that the tree already has as an ancestor or a descendant of the
@@ -290,13 +390,17 @@ runs three suites:
 
 - `test-model`: reading GEDCOM, naming relationships, matching a remembered
   person to a tree, line-ups and what choosing does to the tree, sources and
-  the records they stay with, and whether a source's year fits a birth (no
-  display needed).
+  the records they stay with, whether a source's year fits a birth, and how
+  two records' households and life events are matched row by row while their
+  sources stay apart, and the line on what tells the two apart (no display
+  needed).
 - `test-ui`: the real window on a private Xvfb display, driven from code.
 - `test-e2e`: the built viewer on a private Xvfb display, driven with xdotool
   keyboard and mouse input, including the file dialog, attaching a source to
-  each Ada, marking a person as uncertain, choosing between the two Adas,
-  adding a source to the undecided line-up, and quitting and starting again.
+  each Ada, marking a person as uncertain, comparing the two Adas side by
+  side and following a relative from the comparison into the tree, choosing
+  between them, adding a source to the undecided line-up, and
+  quitting and starting again.
 
 The tests keep their remembered session, their line-ups and their sources in a
 temporary folder, not yours.
@@ -312,6 +416,9 @@ and closes the viewer and the display it started.
 - `src/lineup.c`: uncertain people, the records lined up for them, and the
   choices made, saved per tree.
 - `src/source.c`: the sources attached to records, saved per tree.
+- `src/compare.c`: two records side by side: their parents, siblings and life
+  events, matched row by row, the sources of each, kept apart, and the line
+  on what tells the two apart.
 - `src/chart.c`: the family chart.
 - `src/personcell.c`: a row in the people list and the relatives panel.
 - `src/window.c`, `src/main.c`: the window and the application.

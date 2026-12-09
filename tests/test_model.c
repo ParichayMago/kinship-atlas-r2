@@ -3,6 +3,7 @@
 #include <glib/gstdio.h>
 #include <string.h>
 
+#include "compare.h"
 #include "kinship.h"
 #include "lineup.h"
 #include "model.h"
@@ -2025,6 +2026,653 @@ test_lineup_sources_follow_the_record_chosen (void)
   g_free (path);
 }
 
+/* ---- comparing two records --------------------------------------------- */
+
+/* One row as "Section: first | second [match]", where a side is a relative,
+ * "I3 Father", or what is recorded of a life event, or a source, "1851
+ * Census", or "-" for nothing; a life event goes by its own name instead of
+ * the section's. */
+static char *
+comparison_text (GPtrArray *rows)
+{
+  static const char *matches[] = {
+    [KA_MATCH_SAME] = "same",
+    [KA_MATCH_EACH_OTHER] = "each other",
+    [KA_MATCH_CLOSE] = "close",
+    [KA_MATCH_DIFFERENT] = "different",
+    [KA_MATCH_ONLY_FIRST] = "only first",
+    [KA_MATCH_ONLY_SECOND] = "only second",
+    [KA_MATCH_APART] = "apart",
+  };
+  GString *text = g_string_new (NULL);
+
+  for (guint i = 0; i < rows->len; i++)
+    {
+      const KaCompareRow *row = g_ptr_array_index (rows, i);
+      gboolean event = row->section == KA_SECTION_EVENTS;
+      gboolean source = row->section == KA_SECTION_SOURCES;
+
+      g_assert_true (event == (row->detail != NULL));
+      g_string_append_printf (text, "%s%s:", i > 0 ? "; " : "",
+                              event ? row->detail : ka_section_title (row->section));
+      for (int side = 0; side < 2; side++)
+        {
+          const KaCompareSide *half = &row->sides[side];
+          g_assert_true (!(event || source) || half->person == NULL);
+          g_assert_true (half->person == NULL || half->text != NULL);
+          if (half->person != NULL)
+            g_string_append_printf (text, " %s %s", half->person->id, half->text);
+          else if (source && half->text != NULL)
+            g_string_append_printf (text, " %d %s%s", row->year, half->text,
+                                    row->from_lineup ? " (from the line-up)" : "");
+          else
+            g_string_append_printf (text, " %s", half->text != NULL ? half->text : "-");
+          g_string_append (text, side == 0 ? " |" : "");
+        }
+      g_string_append_printf (text, " [%s]", matches[row->match]);
+
+      /* A source is on one side, and that is never a difference. */
+      gboolean one_sided = row->sides[0].text == NULL || row->sides[1].text == NULL;
+      g_assert_true (source == (row->match == KA_MATCH_APART));
+      g_assert_true (source || (row->year == 0 && !row->from_lineup));
+      if (source)
+        {
+          g_assert_true ((row->sides[0].text == NULL) != (row->sides[1].text == NULL));
+          g_assert_false (ka_match_is_difference (row->match));
+          continue;
+        }
+
+      /* Any other row with nothing on one side is one, and says which. */
+      g_assert_true (one_sided == (row->match == KA_MATCH_ONLY_FIRST ||
+                                   row->match == KA_MATCH_ONLY_SECOND));
+      g_assert_true ((row->match == KA_MATCH_ONLY_FIRST) == (row->sides[1].text == NULL));
+      g_assert_true (!one_sided || ka_match_is_difference (row->match));
+    }
+  return g_string_free (text, FALSE);
+}
+
+static void
+assert_households (KaTree *tree, const char *first, const char *second, const char *expected)
+{
+  GPtrArray *ours = ka_relatives (person (tree, first));
+  GPtrArray *theirs = ka_relatives (person (tree, second));
+  GPtrArray *rows = ka_compare_households (person (tree, first), ours, person (tree, second),
+                                           theirs);
+  char *actual = comparison_text (rows);
+
+  g_assert_cmpstr (actual, ==, expected);
+  g_free (actual);
+  g_ptr_array_unref (rows);
+  g_ptr_array_unref (ours);
+  g_ptr_array_unref (theirs);
+}
+
+static void
+assert_compared (KaLineups *lineups, KaSources *sources, KaLineup *lineup, guint first,
+                 guint second, const char *expected)
+{
+  GPtrArray *rows = ka_lineups_compare (lineups, sources, lineup, first, second);
+  g_assert_nonnull (rows);
+  char *actual = comparison_text (rows);
+
+  g_assert_cmpstr (actual, ==, expected);
+  g_free (actual);
+  g_ptr_array_unref (rows);
+}
+
+static void
+test_two_adas_compared (void)
+{
+  KaTree *tree = ka_tree_load_file (FIXTURE, NULL);
+
+  /* Only the younger Ada has parents in the tree; neither has siblings, so
+   * there is no row for those. Both have a birth year, and not the same. */
+  assert_households (tree, "I1", "I5",
+                     "Parents: - | I3 Father [only second]; "
+                     "Parents: - | I4 Mother [only second]; "
+                     "Birth date: 1850 | 1904 [different]");
+  assert_households (tree, "I5", "I1",
+                     "Parents: I3 Father | - [only first]; "
+                     "Parents: I4 Mother | - [only first]; "
+                     "Birth date: 1904 | 1850 [different]");
+
+  /* A record beside itself has nothing to tell apart. */
+  assert_households (tree, "I5", "I5",
+                     "Parents: I3 Father | I3 Father [same]; "
+                     "Parents: I4 Mother | I4 Mother [same]; "
+                     "Birth date: 1904 | 1904 [same]");
+  ka_tree_free (tree);
+}
+
+static void
+test_households_are_matched_row_by_row (void)
+{
+  /* Two Adas, each with a household of her own. The fathers and one
+   * brother go by the same names; the mothers do too, but were born in
+   * different years. */
+  KaTree *tree = parse_ok (
+    "0 HEAD\n"
+    "0 @I1@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE 12 JAN 1850\n2 PLAC Leeds\n"
+    "1 DEAT\n2 DATE 1912\n2 PLAC York\n"
+    "0 @I2@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE ABT 1850\n2 PLAC LEEDS\n"
+    PERSON ("I3", "John /Moss/", "1820")
+    PERSON ("I4", "Mary /Hale/", "1824")
+    PERSON ("I5", "john /MOSS/", "1820")
+    PERSON ("I6", "Mary /Hale/", "1826")
+    PERSON ("I7", "Tom /Moss/", "1848")
+    UNDATED ("I8", "Tom /Moss/")
+    PERSON ("I9", "Eliza /Moss/", "1853")
+    PERSON ("I10", "Ruth /Moss/", "1855")
+    "0 @F1@ FAM\n1 HUSB @I3@\n1 WIFE @I4@\n1 CHIL @I9@\n1 CHIL @I1@\n1 CHIL @I7@\n"
+    "0 @F2@ FAM\n1 HUSB @I5@\n1 WIFE @I6@\n1 CHIL @I10@\n1 CHIL @I8@\n1 CHIL @I2@\n"
+    "0 TRLR\n");
+
+  assert_households (tree, "I1", "I2",
+                     "Parents: I3 Father | I5 Father [close]; "
+                     "Parents: I4 Mother | - [only first]; "
+                     "Parents: - | I6 Mother [only second]; "
+                     "Siblings: I7 Sibling | I8 Sibling [close]; "
+                     "Siblings: I9 Sibling | - [only first]; "
+                     "Siblings: - | I10 Sibling [only second]; "
+                     "Birth date: 12 Jan 1850 | about 1850 [close]; "
+                     "Birthplace: Leeds | LEEDS [same]; "
+                     "Death date: 1912 | - [only first]; "
+                     "Place of death: York | - [only first]");
+  ka_tree_free (tree);
+
+  /* A relative is paired with the best match there is: the namesake born
+   * the same year before the one with no year, who is left for a namesake
+   * with no year either. Nobody is paired twice. */
+  tree = parse_ok (
+    "0 HEAD\n"
+    PERSON ("I1", "Ada /Moss/", "1850")
+    PERSON ("I2", "Ada /Moss/", "1850")
+    UNDATED ("I3", "Tom /Moss/")
+    PERSON ("I4", "Tom /Moss/", "1848")
+    UNDATED ("I5", "Tom /Moss/")
+    PERSON ("I6", "Tom /Moss/", "1848")
+    PERSON ("I7", "Tom /Moss/", "1861")
+    UNDATED ("I8", "")
+    UNDATED ("I9", "")
+    "0 @F1@ FAM\n1 CHIL @I1@\n1 CHIL @I3@\n1 CHIL @I4@\n1 CHIL @I8@\n"
+    "0 @F2@ FAM\n1 CHIL @I2@\n1 CHIL @I5@\n1 CHIL @I6@\n1 CHIL @I7@\n1 CHIL @I9@\n"
+    "0 TRLR\n");
+  assert_households (tree, "I1", "I2",
+                     "Siblings: I4 Sibling | I6 Sibling [close]; "
+                     "Siblings: - | I7 Sibling [only second]; "
+                     "Siblings: I3 Sibling | I5 Sibling [close]; "
+                     "Siblings: I8 Sibling | - [only first]; "
+                     "Siblings: - | I9 Sibling [only second]; "
+                     "Birth date: 1850 | 1850 [same]");
+  ka_tree_free (tree);
+}
+
+static void
+test_records_of_one_household_compared (void)
+{
+  /* Two Anns in one family, with a brother, and a half-brother by their
+   * father's second marriage. */
+  KaTree *tree = parse_ok (
+    "0 HEAD\n"
+    "0 @I1@ INDI\n1 NAME Ann /Lee/\n1 BIRT\n2 DATE 3 MAR 1850\n2 PLAC Hull\n"
+    "0 @I2@ INDI\n1 NAME Ann /Lee/\n1 BIRT\n2 DATE 9 SEP 1852\n2 PLAC Hull\n"
+    "1 DEAT\n2 PLAC Hull\n"
+    PERSON ("I3", "Sam /Lee/", "1820")
+    PERSON ("I4", "Jane /Roe/", "1825")
+    "0 @I5@ INDI\n1 NAME Will /Lee/\n1 SEX M\n1 BIRT\n2 DATE 1855\n"
+    "0 @I6@ INDI\n1 NAME Kit /Lee/\n1 SEX M\n1 BIRT\n2 DATE 1860\n"
+    PERSON ("I7", "Meg /Poe/", "1830")
+    "0 @F1@ FAM\n1 HUSB @I3@\n1 WIFE @I4@\n1 CHIL @I1@\n1 CHIL @I2@\n1 CHIL @I5@\n"
+    "0 @F2@ FAM\n1 HUSB @I3@\n1 WIFE @I7@\n1 CHIL @I6@\n"
+    "0 TRLR\n");
+
+  /* The parents and brothers are the same records on both sides. Each Ann
+   * is the other's sister, which is one row and no difference. */
+  assert_households (tree, "I1", "I2",
+                     "Parents: I3 Father | I3 Father [same]; "
+                     "Parents: I4 Mother | I4 Mother [same]; "
+                     "Siblings: I2 Sibling | I1 Sibling [each other]; "
+                     "Siblings: I5 Brother | I5 Brother [same]; "
+                     "Siblings: I6 Half-brother | I6 Half-brother [same]; "
+                     "Birth date: 3 Mar 1850 | 9 Sep 1852 [different]; "
+                     "Birthplace: Hull | Hull [same]; "
+                     "Place of death: - | Hull [only second]");
+
+  /* Beside her half-brother, an Ann has a mother he lacks, and each has
+   * the other for a sibling. The full brother is his half-brother. */
+  assert_households (tree, "I1", "I6",
+                     "Parents: I3 Father | I3 Father [same]; "
+                     "Parents: I4 Mother | - [only first]; "
+                     "Parents: - | I7 Mother [only second]; "
+                     "Siblings: I2 Sibling | I2 Half-sibling [same]; "
+                     "Siblings: I5 Brother | I5 Half-brother [same]; "
+                     "Siblings: I6 Half-brother | I1 Half-sibling [each other]; "
+                     "Birth date: 3 Mar 1850 | 1860 [different]; "
+                     "Birthplace: Hull | - [only first]");
+
+  /* A mother beside her daughter: the daughter's mother is the record she
+   * is compared with, which pairs with nobody. */
+  assert_households (tree, "I4", "I1",
+                     "Parents: - | I3 Father [only second]; "
+                     "Parents: - | I4 Mother [only second]; "
+                     "Siblings: - | I2 Sibling [only second]; "
+                     "Siblings: - | I5 Brother [only second]; "
+                     "Siblings: - | I6 Half-brother [only second]; "
+                     "Birth date: 1825 | 3 Mar 1850 [different]; "
+                     "Birthplace: - | Hull [only second]");
+  ka_tree_free (tree);
+}
+
+static void
+test_dates_and_places_compared (void)
+{
+  static const struct { const char *first, *second, *expected; } births[] = {
+    { "2 DATE 12 JAN 1850\n", "2 DATE 12 jan 1850\n",
+      "Birth date: 12 Jan 1850 | 12 Jan 1850 [same]" },
+    { "2 DATE 12 JAN 1850\n", "2 DATE 3 MAR 1850\n",
+      "Birth date: 12 Jan 1850 | 3 Mar 1850 [close]" },
+    { "2 DATE EST 1850\n", "2 DATE 1850\n", "Birth date: estimated 1850 | 1850 [close]" },
+    { "2 DATE BEF 1850\n", "2 DATE BEF 1850\n",
+      "Birth date: before 1850 | before 1850 [same]" },
+    { "2 DATE BEF 1850\n", "2 DATE 1850\n", "Birth date: before 1850 | 1850 [different]" },
+    { "2 DATE BET 1850 AND 1855\n", "2 DATE 1852\n",
+      "Birth date: between 1850 and 1855 | 1852 [different]" },
+    { "2 DATE 1850\n", "2 DATE 1851\n", "Birth date: 1850 | 1851 [different]" },
+    { "2 DATE 12 JAN\n", "2 DATE 3 MAR\n", "Birth date: 12 Jan | 3 Mar [different]" },
+    { "2 DATE 1850\n", "", "Birth date: 1850 | - [only first]" },
+    { "", "2 DATE 1850\n", "Birth date: - | 1850 [only second]" },
+    { "2 PLAC Leeds, Yorkshire\n", "2 PLAC leeds, yorkshire\n",
+      "Birthplace: Leeds, Yorkshire | leeds, yorkshire [same]" },
+    { "2 PLAC Leeds\n", "2 PLAC Leeds, Yorkshire\n",
+      "Birthplace: Leeds | Leeds, Yorkshire [different]" },
+    { "2 PLAC Leeds\n", "", "Birthplace: Leeds | - [only first]" },
+    /* Nothing recorded on either side is no row at all. */
+    { "", "", "" },
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (births); i++)
+    {
+      char *text = g_strdup_printf ("0 HEAD\n"
+                                    "0 @I1@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n%s"
+                                    "0 @I2@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n%s"
+                                    "0 TRLR\n", births[i].first, births[i].second);
+      KaTree *tree = parse_ok (text);
+      assert_households (tree, "I1", "I2", births[i].expected);
+      ka_tree_free (tree);
+      g_free (text);
+    }
+}
+
+static void
+test_candidates_compared_whatever_was_chosen (void)
+{
+  /* An uncertain Ann with parents and a brother, and another Ann with a
+   * father and a sister of her own. */
+  const char *anns =
+    "0 HEAD\n"
+    PERSON ("I1", "Ann /Lee/", "1850")
+    PERSON ("I2", "Ann /Lee/", "1851")
+    PERSON ("I3", "Sam /Lee/", "1820")
+    PERSON ("I4", "Jane /Roe/", "1825")
+    "0 @I5@ INDI\n1 NAME Will /Lee/\n1 SEX M\n1 BIRT\n2 DATE 1855\n"
+    PERSON ("I6", "Saul /Lee/", "1821")
+    "0 @I7@ INDI\n1 NAME Nell /Lee/\n1 SEX F\n1 BIRT\n2 DATE 1849\n"
+    "0 @F1@ FAM\n1 HUSB @I3@\n1 WIFE @I4@\n1 CHIL @I1@\n1 CHIL @I5@\n"
+    "0 @F2@ FAM\n1 HUSB @I6@\n1 CHIL @I7@\n1 CHIL @I2@\n"
+    "0 TRLR\n";
+  const char *compared =
+    "Parents: I3 Father | - [only first]; "
+    "Parents: - | I6 Father [only second]; "
+    "Parents: I4 Mother | - [only first]; "
+    "Siblings: - | I7 Sister [only second]; "
+    "Siblings: I5 Brother | - [only first]; "
+    "Birth date: 1850 | 1851 [different]";
+  const char *turned_round =
+    "Parents: - | I3 Father [only second]; "
+    "Parents: I6 Father | - [only first]; "
+    "Parents: - | I4 Mother [only second]; "
+    "Siblings: I7 Sister | - [only first]; "
+    "Siblings: - | I5 Brother [only second]; "
+    "Birth date: 1851 | 1850 [different]";
+  char *path = write_tree (anns);
+  char *file = ka_lineups_file (path);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+  char *before = NULL, *after = NULL;
+
+  ok (ka_lineups_mark (lineups, person (tree, "I1"), &error), error);
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  assert_lineups (lineups, tree, "I1? [I1 I2]");
+  assert_compared (lineups, NULL, lineup, 0, 1, compared);
+  assert_compared (lineups, NULL, lineup, 1, 0, turned_round);
+  g_assert_null (ka_lineups_compare (lineups, NULL, lineup, 1, 1));
+
+  /* With the second Ann in the first's place she has both households in
+   * the tree and the first has none. Each is still compared with her own. */
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  g_assert_true (g_file_get_contents (file, &before, NULL, NULL));
+  assert_relatives (tree, "I1", "");
+  assert_relatives (tree, "I2", "I3=Father I6=Father I4=Mother I7=Sister I5=Brother");
+  assert_compared (lineups, NULL, lineup, 0, 1, compared);
+  assert_compared (lineups, NULL, lineup, 1, 0, turned_round);
+
+  /* Looking changed nothing: not the choice, the tree, or the saved file. */
+  assert_lineups (lineups, tree, "I1=I2 [I1 I2]");
+  g_assert_cmpint (person (tree, "I1")->standing, ==, KA_STANDING_RULED_OUT);
+  assert_relatives (tree, "I1", "");
+  assert_relatives (tree, "I2", "I3=Father I6=Father I4=Mother I7=Sister I5=Brother");
+  g_assert_true (g_file_get_contents (file, &after, NULL, NULL));
+  g_assert_cmpstr (after, ==, before);
+
+  ok (ka_lineups_choose (lineups, lineup, 0, &error), error);
+  assert_compared (lineups, NULL, lineup, 0, 1, compared);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* A record that is no longer in the file has nothing to compare. */
+  const char *without_candidate =
+    "0 HEAD\n"
+    PERSON ("I1", "Ann /Lee/", "1850")
+    PERSON ("I3", "Sam /Lee/", "1820")
+    "0 @F1@ FAM\n1 HUSB @I3@\n1 CHIL @I1@\n"
+    "0 TRLR\n";
+  g_assert_true (g_file_set_contents (path, without_candidate, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  assert_lineups (lineups, tree, "I1=I1 [I1 -]");
+  g_assert_null (ka_lineups_compare (lineups, NULL, lineup, 0, 1));
+  g_assert_null (ka_lineups_compare (lineups, NULL, lineup, 1, 0));
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  forget_lineups (path);
+  g_remove (path);
+  g_free (before);
+  g_free (after);
+  g_free (file);
+  g_free (path);
+}
+
+static void
+assert_tells_apart (KaTree *tree, const char *first, const char *second, const char *expected)
+{
+  GPtrArray *ours = ka_relatives (person (tree, first));
+  GPtrArray *theirs = ka_relatives (person (tree, second));
+  GPtrArray *rows = ka_compare_households (person (tree, first), ours, person (tree, second),
+                                           theirs);
+  char *actual = ka_compare_tells_apart (person (tree, first), person (tree, second), rows);
+
+  g_assert_cmpstr (actual, ==, expected);
+  g_assert_null (strchr (actual, '\n'));
+  g_free (actual);
+  g_ptr_array_unref (rows);
+  g_ptr_array_unref (ours);
+  g_ptr_array_unref (theirs);
+}
+
+static void
+test_what_tells_two_records_apart (void)
+{
+  /* The two Adas of the example: their births, then the parents that only
+   * the younger has. Turned round, it names the same record. */
+  KaTree *tree = ka_tree_load_file (FIXTURE, NULL);
+  assert_tells_apart (tree, "I1", "I5",
+                      "What tells them apart: born 54 years apart (1850 and 1904); "
+                      "only I5 has parents on record");
+  assert_tells_apart (tree, "I5", "I1",
+                      "What tells them apart: born 54 years apart (1904 and 1850); "
+                      "only I5 has parents on record");
+  assert_tells_apart (tree, "I5", "I5", "Nothing on record here tells them apart");
+  ka_tree_free (tree);
+
+  /* Two households of namesakes. The fathers and a brother are close
+   * matches, and so are the births: none of that tells the Adas apart.
+   * The mothers do, one each; a sibling each does, though not every
+   * sibling; and one Ada alone has a death, its date and its place. */
+  tree = parse_ok (
+    "0 HEAD\n"
+    "0 @I1@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE 12 JAN 1850\n2 PLAC Leeds\n"
+    "1 DEAT\n2 DATE 1912\n2 PLAC York\n"
+    "0 @I2@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE ABT 1850\n2 PLAC LEEDS\n"
+    PERSON ("I3", "John /Moss/", "1820")
+    PERSON ("I4", "Mary /Hale/", "1824")
+    PERSON ("I5", "john /MOSS/", "1820")
+    PERSON ("I6", "Mary /Hale/", "1826")
+    PERSON ("I7", "Tom /Moss/", "1848")
+    UNDATED ("I8", "Tom /Moss/")
+    PERSON ("I9", "Eliza /Moss/", "1853")
+    PERSON ("I10", "Ruth /Moss/", "1855")
+    PERSON ("I11", "Ada /Moss/", "1850")
+    "0 @F1@ FAM\n1 HUSB @I3@\n1 WIFE @I4@\n1 CHIL @I9@\n1 CHIL @I1@\n1 CHIL @I7@\n"
+    "0 @F2@ FAM\n1 HUSB @I5@\n1 WIFE @I6@\n1 CHIL @I10@\n1 CHIL @I8@\n1 CHIL @I2@\n"
+    "0 TRLR\n");
+  assert_tells_apart (tree, "I1", "I2",
+                      "What tells them apart: different mothers; some different siblings; "
+                      "only I1 has a death on record");
+  /* An Ada with no household: everything of the kind is the other's. */
+  assert_tells_apart (tree, "I11", "I1",
+                      "What tells them apart: only I1 has parents, siblings, a birthplace and "
+                      "a death on record");
+  /* Nothing is recorded of one that the other contradicts or lacks. */
+  assert_tells_apart (tree, "I11", "I11", "Nothing on record here tells them apart");
+  ka_tree_free (tree);
+
+  /* Two Anns in one family, with a brother, and a half-brother by their
+   * father's second marriage. */
+  tree = parse_ok (
+    "0 HEAD\n"
+    "0 @I1@ INDI\n1 NAME Ann /Lee/\n1 BIRT\n2 DATE 3 MAR 1850\n2 PLAC Hull\n"
+    "0 @I2@ INDI\n1 NAME Ann /Lee/\n1 BIRT\n2 DATE 9 SEP 1852\n2 PLAC Hull\n"
+    "1 DEAT\n2 PLAC Hull\n"
+    PERSON ("I3", "Sam /Lee/", "1820")
+    PERSON ("I4", "Jane /Roe/", "1825")
+    "0 @I5@ INDI\n1 NAME Will /Lee/\n1 SEX M\n1 BIRT\n2 DATE 1855\n"
+    "0 @I6@ INDI\n1 NAME Kit /Lee/\n1 SEX M\n1 BIRT\n2 DATE 1860\n"
+    PERSON ("I7", "Meg /Poe/", "1830")
+    PERSON ("I8", "Ann /Lee/", "1851")
+    "0 @F1@ FAM\n1 HUSB @I3@\n1 WIFE @I4@\n1 CHIL @I1@\n1 CHIL @I2@\n1 CHIL @I5@\n"
+    "0 @F2@ FAM\n1 HUSB @I3@\n1 WIFE @I7@\n1 CHIL @I6@\n"
+    "0 @F3@ FAM\n1 WIFE @I4@\n1 CHIL @I8@\n"
+    "0 TRLR\n");
+
+  /* That each is the other's sister settles it, and comes first. */
+  assert_tells_apart (tree, "I1", "I2",
+                      "What tells them apart: each is the other\u2019s sibling; "
+                      "born 2 years apart (1850 and 1852); only I2 has a place of death on "
+                      "record");
+  assert_tells_apart (tree, "I1", "I6",
+                      "What tells them apart: each is the other\u2019s half-sibling; "
+                      "born 10 years apart (1850 and 1860); different mothers; "
+                      "I1 has another sibling; only I1 has a birthplace on record");
+  /* A mother beside her daughter. */
+  assert_tells_apart (tree, "I4", "I1",
+                      "What tells them apart: I4 is I1\u2019s mother; "
+                      "born 25 years apart (1825 and 1850); "
+                      "only I1 has parents, siblings and a birthplace on record");
+  /* A half-sister by the mother alone has one parent fewer, and the same
+   * siblings bar the half-brother on the father's side. */
+  assert_tells_apart (tree, "I1", "I8",
+                      "What tells them apart: each is the other\u2019s half-sibling; "
+                      "born 1 year apart (1850 and 1851); I1 has another parent; "
+                      "I1 has another sibling; only I1 has a birthplace on record");
+  ka_tree_free (tree);
+
+  /* Two Anns with one mother and a father each. One has a half-brother on
+   * her father's side: the other Ann has a sibling too, the first Ann, so
+   * that is one sibling more and not the only one on record. */
+  tree = parse_ok (
+    "0 HEAD\n"
+    PERSON ("I1", "Ann /Lee/", "1850")
+    PERSON ("I2", "Ann /Lee/", "1850")
+    "0 @I3@ INDI\n1 NAME Jane /Roe/\n1 SEX F\n"
+    "0 @I4@ INDI\n1 NAME Sam /Lee/\n1 SEX M\n"
+    "0 @I5@ INDI\n1 NAME Abe /Lee/\n1 SEX M\n"
+    UNDATED ("I6", "Kit /Lee/")
+    "0 @I7@ INDI\n1 NAME Meg /Poe/\n1 SEX F\n"
+    "0 @I8@ INDI\n1 NAME Nell /Fox/\n1 SEX F\n"
+    PERSON ("I9", "Ann /Lee/", "1850")
+    PERSON ("I10", "Ann /Lee/", "1850")
+    "0 @I11@ INDI\n1 NAME Joan /Roe/\n1 SEX F\n"
+    "0 @F1@ FAM\n1 HUSB @I4@\n1 WIFE @I3@\n1 CHIL @I1@\n"
+    "0 @F2@ FAM\n1 HUSB @I5@\n1 WIFE @I3@\n1 CHIL @I2@\n"
+    "0 @F3@ FAM\n1 HUSB @I4@\n1 CHIL @I6@\n"
+    "0 @F4@ FAM\n1 WIFE @I11@\n1 CHIL @I9@\n"
+    "0 @F5@ FAM\n1 WIFE @I7@\n1 CHIL @I9@\n"
+    "0 @F6@ FAM\n1 WIFE @I11@\n1 CHIL @I10@\n"
+    "0 @F7@ FAM\n1 WIFE @I8@\n1 CHIL @I10@\n"
+    "0 TRLR\n");
+  assert_households (tree, "I1", "I2",
+                     "Parents: I3 Mother | I3 Mother [same]; "
+                     "Parents: I4 Father | - [only first]; "
+                     "Parents: - | I5 Father [only second]; "
+                     "Siblings: I2 Half-sibling | I1 Half-sibling [each other]; "
+                     "Siblings: I6 Half-sibling | - [only first]; "
+                     "Birth date: 1850 | 1850 [same]");
+  assert_tells_apart (tree, "I1", "I2",
+                      "What tells them apart: each is the other\u2019s half-sibling; "
+                      "different fathers; I1 has another sibling");
+  /* Two Anns who have one mother and another mother each: the mothers
+   * they do not share are not "different mothers", with one in common. */
+  assert_tells_apart (tree, "I9", "I10",
+                      "What tells them apart: each is the other\u2019s half-sibling; "
+                      "some different parents");
+  ka_tree_free (tree);
+
+  /* Only two dates that each name a year are said to be years apart, with
+   * "c." kept on an approximate one; and only different dates count. */
+  static const struct { const char *first, *second, *expected; } births[] = {
+    { "2 DATE 12 JAN 1850\n", "2 DATE 3 MAR 1850\n", NULL },
+    { "2 DATE EST 1850\n", "2 DATE 1850\n", NULL },
+    { "2 DATE 1850\n", "2 DATE 1851\n", "born 1 year apart (1850 and 1851)" },
+    { "2 DATE ABT 1850\n", "2 DATE 6 MAY 1853\n", "born 3 years apart (c. 1850 and 1853)" },
+    { "2 DATE BEF 1850\n", "2 DATE 1850\n", "different birth dates" },
+    { "2 DATE BET 1850 AND 1855\n", "2 DATE 1852\n", "different birth dates" },
+    { "2 DATE 12 JAN\n", "2 DATE 3 MAR\n", "different birth dates" },
+    { "2 DATE 1850\n", "", "only I1 has a birth date on record" },
+    { "", "2 DATE 1850\n2 PLAC Leeds\n", "only I2 has a birth on record" },
+    { "2 PLAC Leeds\n", "2 PLAC Leeds, Yorkshire\n", "born in different places" },
+    { "2 DATE 1850\n2 PLAC Leeds\n1 DEAT\n2 DATE 1912\n2 PLAC York\n",
+      "2 DATE 1850\n2 PLAC Hull\n1 DEAT\n2 DATE 1920\n2 PLAC Hull\n",
+      "born in different places; died 8 years apart (1912 and 1920); died in different places" },
+    { "", "", NULL },
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (births); i++)
+    {
+      char *text = g_strdup_printf ("0 HEAD\n"
+                                    "0 @I1@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n%s"
+                                    "0 @I2@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n%s"
+                                    "0 TRLR\n", births[i].first, births[i].second);
+      char *expected = births[i].expected != NULL
+        ? g_strdup_printf ("What tells them apart: %s", births[i].expected)
+        : g_strdup ("Nothing on record here tells them apart");
+      tree = parse_ok (text);
+      assert_tells_apart (tree, "I1", "I2", expected);
+      ka_tree_free (tree);
+      g_free (expected);
+      g_free (text);
+    }
+}
+
+static void
+test_sources_stay_under_their_own_record (void)
+{
+  const char *adas = "0 HEAD\n" PERSON ("I1", "Ada /Moss/", "1850")
+                     PERSON ("I5", "Ada /Moss/", "1904") "0 TRLR\n";
+  char *path = write_tree (adas);
+  char *file = ka_sources_file (path);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  KaSources *sources = ka_sources_open (tree, path);
+  KaPerson *elder = person (tree, "I1"), *younger = person (tree, "I5");
+  GError *error = NULL;
+  char *before = NULL, *after = NULL;
+
+  ok (ka_lineups_mark (lineups, elder, &error), error);
+  KaLineup *lineup = ka_lineups_for_place (lineups, elder);
+  assert_lineups (lineups, tree, "I1? [I1 I5]");
+
+  /* With no sources there is nothing to list. */
+  assert_compared (lineups, sources, lineup, 0, 1, "Birth date: 1850 | 1904 [different]");
+
+  /* Each Ada's census is a row of its own, on her side, earliest first. */
+  ok (ka_sources_attach (sources, younger, 1911, "Census: Ada, 7", &error), error);
+  ok (ka_sources_attach (sources, elder, 1851, "Census: Ada Moss, daughter, aged 1", &error),
+      error);
+  assert_compared (lineups, sources, lineup, 0, 1,
+                   "Birth date: 1850 | 1904 [different]; "
+                   "Sources: 1851 Census: Ada Moss, daughter, aged 1 | - [apart]; "
+                   "Sources: - | 1911 Census: Ada, 7 [apart]");
+  assert_compared (lineups, sources, lineup, 1, 0,
+                   "Birth date: 1904 | 1850 [different]; "
+                   "Sources: - | 1851 Census: Ada Moss, daughter, aged 1 [apart]; "
+                   "Sources: 1911 Census: Ada, 7 | - [apart]");
+
+  /* The same words attached to both Adas are two sources, not one that
+   * they share: the first record's row, then the second's. */
+  ok (ka_sources_attach (sources, younger, 1881, "Parish register: Ada Moss", &error), error);
+  ok (ka_sources_attach (sources, elder, 1881, "Parish register: Ada Moss", &error), error);
+  ok (ka_sources_attach (sources, elder, 1921, "Letter", &error), error);
+  const char *listed =
+    "Birth date: 1850 | 1904 [different]; "
+    "Sources: 1851 Census: Ada Moss, daughter, aged 1 | - [apart]; "
+    "Sources: 1881 Parish register: Ada Moss | - [apart]; "
+    "Sources: - | 1881 Parish register: Ada Moss [apart]; "
+    "Sources: - | 1911 Census: Ada, 7 [apart]; "
+    "Sources: 1921 Letter | - [apart]";
+  assert_compared (lineups, sources, lineup, 0, 1, listed);
+
+  /* Sources are not compared, so they are no part of what tells the Adas
+   * apart: not the ones only one has, nor the one both have alike. */
+  GPtrArray *rows = ka_lineups_compare (lineups, sources, lineup, 0, 1);
+  char *apart = ka_compare_tells_apart (elder, younger, rows);
+  g_assert_cmpstr (apart, ==, "What tells them apart: born 54 years apart (1850 and 1904)");
+  g_free (apart);
+  g_ptr_array_unref (rows);
+
+  /* A source added to the line-up itself is attached to neither record
+   * while the line-up is undecided, so it is under neither. */
+  ok (ka_lineups_add_source (lineups, lineup, 1861, "Census: Ada, 11", &error), error);
+  assert_compared (lineups, sources, lineup, 0, 1, listed);
+
+  /* It goes with the record chosen, and is under that record from then. */
+  ok (ka_lineups_choose (lineups, lineup, 0, &error), error);
+  g_assert_true (g_file_get_contents (file, &before, NULL, NULL));
+  assert_compared (lineups, sources, lineup, 0, 1,
+                   "Birth date: 1850 | 1904 [different]; "
+                   "Sources: 1851 Census: Ada Moss, daughter, aged 1 | - [apart]; "
+                   "Sources: 1861 Census: Ada, 11 (from the line-up) | - [apart]; "
+                   "Sources: 1881 Parish register: Ada Moss | - [apart]; "
+                   "Sources: - | 1881 Parish register: Ada Moss [apart]; "
+                   "Sources: - | 1911 Census: Ada, 7 [apart]; "
+                   "Sources: 1921 Letter | - [apart]");
+
+  /* Listing them attached nothing to anyone. */
+  assert_sources (sources, tree,
+                  "I1: 1851 Census: Ada Moss, daughter, aged 1 | "
+                  "1881 Parish register: Ada Moss | 1921 Letter; "
+                  "I5: 1881 Parish register: Ada Moss | 1911 Census: Ada, 7");
+  g_assert_true (g_file_get_contents (file, &after, NULL, NULL));
+  g_assert_cmpstr (after, ==, before);
+
+  /* Without the sources there is only the household to compare. */
+  ok (ka_lineups_choose (lineups, lineup, -1, &error), error);
+  assert_compared (lineups, NULL, lineup, 0, 1, "Birth date: 1850 | 1904 [different]");
+
+  ka_sources_free (sources);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+  forget_lineups (path);
+  forget_sources (path);
+  g_remove (path);
+  g_free (before);
+  g_free (after);
+  g_free (file);
+  g_free (path);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -2082,6 +2730,15 @@ main (int argc, char **argv)
   g_test_add_func ("/source/in-a-lineup", test_lineup_source_is_checked_against_each_candidate);
   g_test_add_func ("/source/follow-the-record-chosen",
                    test_lineup_sources_follow_the_record_chosen);
+
+  g_test_add_func ("/compare/two-adas", test_two_adas_compared);
+  g_test_add_func ("/compare/row-by-row", test_households_are_matched_row_by_row);
+  g_test_add_func ("/compare/one-household", test_records_of_one_household_compared);
+  g_test_add_func ("/compare/dates-and-places", test_dates_and_places_compared);
+  g_test_add_func ("/compare/whatever-was-chosen",
+                   test_candidates_compared_whatever_was_chosen);
+  g_test_add_func ("/compare/tells-apart", test_what_tells_two_records_apart);
+  g_test_add_func ("/compare/sources-stay-apart", test_sources_stay_under_their_own_record);
 
   int status = g_test_run ();
   char *folder = g_build_filename (state, "kinship-atlas", NULL);

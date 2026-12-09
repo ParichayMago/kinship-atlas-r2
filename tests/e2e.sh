@@ -2,8 +2,9 @@
 # End-to-end check with real keyboard and mouse input: start the viewer on a
 # private X display, open the example tree through the file dialog, find the
 # two Adas with the search box and select each of them, attach a source to
-# one, then mark her as uncertain, choose between the two, come back to the
-# choice, and add a source to the undecided line-up itself.
+# one, then mark her as uncertain, compare the two side by side and follow a
+# relative from the comparison into the tree, choose between them, come back
+# to the choice, and add a source to the undecided line-up itself.
 #
 # Every wait has a deadline, and the viewer and the display are closed on exit
 # whatever happens.
@@ -249,6 +250,41 @@ xdotool key alt+m
 expect_title "Ada Moss (b. 1850 · uncertain) - family.ged - Kinship Atlas"
 expect_saved 'candidate-ids=I1;I5;'
 expect_saved 'chosen=0'
+
+# Alt+H sets the two Adas side by side in a window of its own: the parents
+# and siblings of each, the events of their lives and the sources of each.
+# The younger Ada's father, Robin, is the first row of her column. A click on
+# him opens him in the tree, and the comparison is put away for it.
+comparison_closed() {
+  ! window_named '^Compare Households$'
+}
+
+sleep 0.5
+xdotool key alt+h
+wait_for "the comparison of the two Adas" window_named '^Compare Households$'
+compare=$(window_named '^Compare Households$')
+sleep 0.5
+xdotool mousemove --window "$compare" 380 212 click 1
+expect_title "Robin Moss (b. 1876) - family.ged - Kinship Atlas"
+wait_for "the comparison to close" comparison_closed
+
+# Back on the elder Ada, the first row of the people list, the comparison
+# opens again, and Escape puts it away. Looking is not choosing: she is
+# still the one on show, uncertain, and the line-up is undecided.
+xdotool mousemove --window "$main" 120 122 click 1
+expect_title "Ada Moss (b. 1850 · uncertain) - family.ged - Kinship Atlas"
+sleep 0.5
+xdotool key alt+h
+wait_for "the comparison of the two Adas" window_named '^Compare Households$'
+compare=$(window_named '^Compare Households$')
+focus "$compare"
+xdotool key Escape
+wait_for "the comparison to close" comparison_closed
+focus "$main"
+title_is "Ada Moss (b. 1850 · uncertain) - family.ged - Kinship Atlas" ||
+  fail "comparing the two Adas changed who is shown"
+lineup_has 'chosen=0' || fail "comparing the two Adas changed the choice"
+echo "ok - the two Adas were compared side by side without changing the choice"
 
 # The younger Ada is the elder's grandchild, so she cannot be the elder: her
 # card is there to say so, with no "Choose" on it. Alt+C presses the only

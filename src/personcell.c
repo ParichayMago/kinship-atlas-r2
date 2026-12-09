@@ -185,6 +185,19 @@ ka_person_cell_get_preferred_width (GtkCellRenderer *cell, GtkWidget *widget,
     *natural = 280;
 }
 
+/* The row is drawn across the whole cell, the record ID at its far end, so
+ * the whole cell is what has the keyboard when the cell does. */
+static void
+ka_person_cell_get_aligned_area (GtkCellRenderer *cell, GtkWidget *widget,
+                                 GtkCellRendererState flags, const GdkRectangle *cell_area,
+                                 GdkRectangle *aligned_area)
+{
+  (void) cell;
+  (void) widget;
+  (void) flags;
+  *aligned_area = *cell_area;
+}
+
 static void
 ka_person_cell_render (GtkCellRenderer *cell, cairo_t *cr, GtkWidget *widget,
                        const GdkRectangle *background_area, const GdkRectangle *cell_area,
@@ -277,6 +290,7 @@ ka_person_cell_class_init (KaPersonCellClass *klass)
   object_class->get_property = ka_person_cell_get_property;
   object_class->finalize = ka_person_cell_finalize;
   cell_class->render = ka_person_cell_render;
+  cell_class->get_aligned_area = ka_person_cell_get_aligned_area;
   cell_class->get_preferred_width = ka_person_cell_get_preferred_width;
   cell_class->get_preferred_height = ka_person_cell_get_preferred_height;
   cell_class->get_preferred_height_for_width = ka_person_cell_get_preferred_height_for_width;

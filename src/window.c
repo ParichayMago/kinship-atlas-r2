@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "compare.h"
 #include "kinship.h"
 #include "lineup.h"
 #include "personcell.h"
@@ -14,6 +15,9 @@
 #define MAX_LINEUPS_HEIGHT 360
 #define MAX_SOURCES_HEIGHT 220
 #define SOURCE_NOTE_CHARS 44
+#define COMPARISON_WIDTH 760
+#define MAX_COMPARISON_HEIGHT 554
+#define RESULT_WIDTH 150
 
 struct _KaWindow {
   GtkWidget *window;
@@ -47,6 +51,9 @@ struct _KaWindow {
   GtkWidget *lineups_scroller;
   GtkWidget *lineups_box;
   GHashTable *reopened;       /* KaPerson*: line-ups whose ruled-out cards are on show */
+  struct _Comparer *comparer; /* the comparison of two records that is open, or NULL */
+  GHashTable *compared;       /* KaPerson* -> KaPerson*[2]: the records last compared
+                               * in that person's line-up */
   GtkWidget *lineup_focus;    /* where the keyboard goes after a line-up changes */
   KaPerson *lineup_focus_place;
   GtkWidget *chart_scroller;
@@ -77,6 +84,7 @@ struct _KaWindow {
 static void apply_filter (KaWindow *self);
 static gboolean hover_idle (gpointer user_data);
 static void build_lineups (KaWindow *self, KaPerson *person);
+static void close_comparison (KaWindow *self);
 static void sourcer_set_person (struct _Sourcer *sourcer, KaPerson *person);
 static void refresh_fits (KaWindow *self);
 static void fit_lineups_height (KaWindow *self, int width);
@@ -86,8 +94,9 @@ static GtkWidget *left_label (void);
 static GtkWidget *message_label (const char *markup);
 static GtkTreeStore *relatives_store_new (void);
 static gboolean on_namesake_link (GtkLabel *label, const char *uri, gpointer user_data);
-static void add_person_column (GtkTreeView *view, int name_column, int year_column,
-                               int id_column, int detail_column);
+static GtkTreeViewColumn *add_person_column (GtkTreeView *view, int name_column,
+                                             int year_column, int id_column,
+                                             int detail_column);
 
 /* ---- small helpers ----------------------------------------------------- */
 
@@ -756,7 +765,7 @@ on_people_selection_changed (GtkTreeSelection *selection, gpointer user_data)
  * at the far end and, in the relatives panel, the relationship underneath.
  * Every row has the same height, so the view never has to measure rows:
  * trees with tens of thousands of people stay quick to fill and scroll. */
-static void
+static GtkTreeViewColumn *
 add_person_column (GtkTreeView *view, int name_column, int year_column, int id_column,
                    int detail_column)
 {
@@ -777,6 +786,7 @@ add_person_column (GtkTreeView *view, int name_column, int year_column, int id_c
   gtk_tree_view_set_fixed_height_mode (view, TRUE);
   gtk_tree_view_set_headers_visible (view, FALSE);
   gtk_tree_view_set_enable_search (view, FALSE);
+  return column;
 }
 
 static void
@@ -860,6 +870,9 @@ navigate_idle (gpointer user_data)
   self->navigate_id = 0;
   self->navigate_to = NULL;
   self->navigate_redraw = FALSE;
+  /* A relative picked in the comparison is opened in the tree, which the
+   * comparison would be in front of. */
+  close_comparison (self);
   if (person != NULL && redraw && person == self->selected)
     {
       /* The same person, changed: a search that hides them stays as it is. */
@@ -1998,6 +2011,7 @@ on_discard_clicked (GtkButton *button, gpointer user_data)
   gboolean saved = ka_lineups_discard (action->self->lineups, lineup, action->self->sources,
                                        &error);
   g_hash_table_remove (action->self->reopened, action->place);
+  g_hash_table_remove (action->self->compared, action->place);
   lineup_changed (action->self, action->place, before, saved, error);
 }
 
@@ -2689,6 +2703,682 @@ build_fold (KaWindow *self, KaLineup *lineup, GPtrArray *cards)
   return button;
 }
 
+/* ---- comparing two records --------------------------------------------- */
+
+/* Two records of a line-up set side by side in a window of their own: the
+ * parents and siblings of each, and the events of each life. A row holds
+ * what the two have in common; what only one of them has is a row with
+ * nothing beside it, marked as a difference. Each record is shown with the
+ * household it has in its own right, so the comparison reads the same
+ * whatever has been chosen, and looking changes nothing.
+ *
+ * Under those are the sources of each record, every one in the column of
+ * the record it is attached to and in a row to itself: a source of one
+ * namesake is never read as the other's, or as a match for one of hers. */
+typedef struct _Comparer {
+  KaWindow *self;
+  KaPerson *place;       /* the uncertain person of the line-up */
+  KaPerson *sides[2];    /* the records compared */
+  GtkWidget *dialog;
+  GtkWidget *pickers[2];
+  GtkWidget *headings[2];
+  GtkWidget *apart;      /* in a line, what tells the two apart */
+  GtkWidget *note;
+  GtkWidget *summary;
+  GtkWidget *view;
+  GtkTreeStore *store;
+  gboolean filling;
+  KaPerson *pressed;     /* the relative the mouse went down on */
+} Comparer;
+
+#define NOTHING "\u2014"
+
+/* The records of a line-up that can be compared: the ones still in the
+ * tree (KaPerson*). Free with g_ptr_array_unref. */
+static GPtrArray *
+comparable_records (const KaLineup *lineup)
+{
+  GPtrArray *people = g_ptr_array_new ();
+  for (guint i = 0; i < lineup->candidates->len; i++)
+    {
+      KaPerson *person = ((KaLineupRecord *) g_ptr_array_index (lineup->candidates, i))->person;
+      if (person != NULL)
+        g_ptr_array_add (people, person);
+    }
+  return people;
+}
+
+static char *
+match_text (const KaCompareRow *row, KaPerson *const *sides)
+{
+  gboolean relative = row->section != KA_SECTION_EVENTS;
+
+  switch (row->match)
+    {
+    case KA_MATCH_SAME:
+      return g_strdup (relative ? "= Same record" : "= Same");
+    case KA_MATCH_EACH_OTHER:
+      return g_strdup ("= Each other");
+    case KA_MATCH_CLOSE:
+      return g_strdup (relative ? "\u2248 Same name" : "\u2248 Same year");
+    case KA_MATCH_DIFFERENT:
+      return g_strdup ("\u2260 Different");
+    case KA_MATCH_ONLY_FIRST:
+      return g_strdup_printf ("\u2260 Only %s", sides[0]->id);
+    case KA_MATCH_ONLY_SECOND:
+      return g_strdup_printf ("\u2260 Only %s", sides[1]->id);
+    case KA_MATCH_APART:
+      return g_strdup_printf ("Attached to %s", sides[row->sides[0].text != NULL ? 0 : 1]->id);
+    }
+  return NULL;
+}
+
+/* A source in full, for a row that has room for one line of its note. */
+static char *
+source_tooltip (const KaCompareRow *row, KaPerson *const *sides)
+{
+  int side = row->sides[0].text != NULL ? 0 : 1;
+  char *who = person_text (sides[side]);
+  char *markup = g_markup_printf_escaped ("%d \u00b7 %s\nAttached to %s%s", row->year,
+                                          row->sides[side].text, who,
+                                          row->from_lineup ? " \u00b7 from the line-up" : "");
+  g_free (who);
+  return markup;
+}
+
+static char *
+comparison_summary (GPtrArray *rows)
+{
+  guint different = 0, close = 0, same = 0;
+
+  /* Sources are listed, not compared: they count for nothing here. */
+  for (guint i = 0; i < rows->len; i++)
+    {
+      KaMatch match = ((KaCompareRow *) g_ptr_array_index (rows, i))->match;
+      if (ka_match_is_difference (match))
+        different++;
+      else if (match == KA_MATCH_CLOSE)
+        close++;
+      else if (match != KA_MATCH_APART)
+        same++;
+    }
+  if (different + close + same == 0)
+    return g_strdup ("Nothing is recorded of either record\u2019s parents, siblings or life "
+                     "events.");
+
+  GString *text = g_string_new (NULL);
+  if (different == 0)
+    g_string_append (text, "No differences");
+  else
+    g_string_append_printf (text, "%u difference%s", different, different == 1 ? "" : "s");
+  if (close > 0)
+    g_string_append_printf (text, " \u00b7 %u close match%s", close, close == 1 ? "" : "es");
+  if (same > 0)
+    g_string_append_printf (text, " \u00b7 %u the same", same);
+  return g_string_free (text, FALSE);
+}
+
+/* One record's half of a row: a relative as the relatives panel lists them,
+ * or what is recorded of a life event with which event it is underneath, or
+ * the year of a source with its note underneath. A source is on one side
+ * only, and the other is left blank: no dash, which would say that the
+ * other record lacks something. */
+static void
+set_comparison_side (GtkTreeStore *store, GtkTreeIter *iter, int side, const KaCompareRow *row)
+{
+  const KaCompareSide *half = &row->sides[side];
+  int first = side == 0 ? KA_COMPARISON_FIRST_NAME : KA_COMPARISON_SECOND_NAME;
+
+  if (row->section == KA_SECTION_SOURCES)
+    {
+      char *year = half->text != NULL ? g_strdup_printf ("%d", row->year) : g_strdup ("");
+      gtk_tree_store_set (store, iter, first, year, first + 3, half->text, -1);
+      g_free (year);
+      return;
+    }
+
+  char *year = half->person != NULL ? year_text (half->person) : NULL;
+  gtk_tree_store_set (store, iter,
+                      first, half->person != NULL ? half->person->name
+                             : half->text != NULL ? half->text : NOTHING,
+                      first + 1, year,
+                      first + 2, half->person != NULL ? half->person->id : NULL,
+                      first + 3, half->person != NULL ? half->text : row->detail,
+                      -1);
+  g_free (year);
+}
+
+static void
+comparer_fill (Comparer *comparer)
+{
+  KaWindow *self = comparer->self;
+  KaLineup *lineup = ka_lineups_for_place (self->lineups, comparer->place);
+  GtkTreeView *view = GTK_TREE_VIEW (comparer->view);
+  GtkTreeStore *store = comparer->store;
+  int at[2] = { -1, -1 };
+
+  for (guint i = 0; lineup != NULL && i < lineup->candidates->len; i++)
+    {
+      KaPerson *person = ((KaLineupRecord *) g_ptr_array_index (lineup->candidates, i))->person;
+      for (int side = 0; side < 2; side++)
+        if (person != NULL && person == comparer->sides[side])
+          at[side] = (int) i;
+    }
+
+  gtk_tree_view_set_model (view, NULL);
+  gtk_tree_store_clear (store);
+  GPtrArray *rows = at[0] >= 0 && at[1] >= 0
+    ? ka_lineups_compare (self->lineups, self->sources, lineup, (guint) at[0], (guint) at[1])
+    : NULL;
+  if (rows == NULL)
+    return;
+
+  comparer->filling = TRUE;
+  for (int side = 0; side < 2; side++)
+    {
+      char *who = person_text (comparer->sides[side]);
+      gtk_label_set_text (GTK_LABEL (comparer->headings[side]), who);
+      gtk_widget_set_tooltip_text (comparer->headings[side], who);
+      gtk_combo_box_set_active_id (GTK_COMBO_BOX (comparer->pickers[side]),
+                                   comparer->sides[side]->id);
+      g_free (who);
+    }
+  comparer->filling = FALSE;
+
+  for (int section = 0; section < KA_N_SECTIONS; section++)
+    {
+      GtkTreeIter heading, iter;
+      gboolean any = FALSE;
+
+      gtk_tree_store_insert_with_values (store, &heading, NULL, -1,
+                                         KA_COMPARISON_FIRST_DETAIL, ka_section_title (section),
+                                         -1);
+      for (guint i = 0; i < rows->len; i++)
+        {
+          const KaCompareRow *row = g_ptr_array_index (rows, i);
+          if ((int) row->section != section)
+            continue;
+
+          char *result = match_text (row, comparer->sides);
+          char *tooltip = row->section == KA_SECTION_SOURCES
+            ? source_tooltip (row, comparer->sides) : NULL;
+          gtk_tree_store_insert_with_values (store, &iter, &heading, -1,
+                                             KA_COMPARISON_RESULT, result,
+                                             KA_COMPARISON_DIFFERENT,
+                                             ka_match_is_difference (row->match),
+                                             KA_COMPARISON_TOOLTIP, tooltip,
+                                             -1);
+          set_comparison_side (store, &iter, 0, row);
+          set_comparison_side (store, &iter, 1, row);
+          g_free (tooltip);
+          g_free (result);
+          any = TRUE;
+        }
+      /* A section with nothing in it says so, rather than going missing. */
+      if (!any)
+        gtk_tree_store_insert_with_values (store, NULL, &heading, -1,
+                                           KA_COMPARISON_FIRST_NAME, NOTHING,
+                                           KA_COMPARISON_SECOND_NAME, NOTHING,
+                                           KA_COMPARISON_RESULT, "None for either",
+                                           -1);
+    }
+
+  /* Another record in the uncertain place has changed who the parents and
+   * siblings of these two are in the tree; here they are as they were. */
+  KaPerson *occupant = ka_lineup_get_occupant (lineup);
+  gboolean moved = FALSE;
+  for (int side = 0; side < 2; side++)
+    moved |= occupant != comparer->place && (comparer->sides[side] == comparer->place ||
+                                             comparer->sides[side] == occupant);
+  gtk_widget_set_visible (comparer->note, moved);
+
+  char *summary = comparison_summary (rows);
+  gtk_label_set_text (GTK_LABEL (comparer->summary), summary);
+  g_free (summary);
+
+  /* It is kept to its line; what does not fit is in the tooltip. */
+  char *apart = ka_compare_tells_apart (comparer->sides[0], comparer->sides[1], rows);
+  gtk_label_set_text (GTK_LABEL (comparer->apart), apart);
+  gtk_widget_set_tooltip_text (comparer->apart, apart);
+  g_free (apart);
+
+  gtk_tree_view_set_model (view, GTK_TREE_MODEL (store));
+  gtk_tree_view_expand_all (view);
+  g_ptr_array_unref (rows);
+}
+
+/* The two records are the ones the line-up is compared on next time, so
+ * that following a relative into the tree and coming back picks up where
+ * the comparison was. */
+static void
+remember_compared (Comparer *comparer)
+{
+  KaPerson **pair = g_new (KaPerson *, 2);
+  pair[0] = comparer->sides[0];
+  pair[1] = comparer->sides[1];
+  g_hash_table_insert (comparer->self->compared, comparer->place, pair);
+}
+
+/* Picking the record that is already on the other side swaps the two. */
+static void
+on_comparer_picked (GtkComboBox *picker, gpointer user_data)
+{
+  Comparer *comparer = user_data;
+  int side = GTK_WIDGET (picker) == comparer->pickers[0] ? 0 : 1;
+  const char *id = gtk_combo_box_get_active_id (picker);
+  KaPerson *person = id != NULL && comparer->self->tree != NULL
+    ? ka_tree_find (comparer->self->tree, id) : NULL;
+
+  if (comparer->filling || person == NULL || person == comparer->sides[side])
+    return;
+  if (person == comparer->sides[1 - side])
+    comparer->sides[1 - side] = comparer->sides[side];
+  comparer->sides[side] = person;
+  remember_compared (comparer);
+  comparer_fill (comparer);
+}
+
+/* The parent or sibling in one record's column of a row, or NULL: for the
+ * column at the end, and for a row that is not about a relative. */
+static KaPerson *
+comparison_relative (Comparer *comparer, GtkTreePath *path, GtkTreeViewColumn *column)
+{
+  GtkTreeView *view = GTK_TREE_VIEW (comparer->view);
+  GtkTreeModel *model = GTK_TREE_MODEL (comparer->store);
+  int id_column = column == NULL ? -1
+                : column == gtk_tree_view_get_column (view, 0) ? KA_COMPARISON_FIRST_ID
+                : column == gtk_tree_view_get_column (view, 1) ? KA_COMPARISON_SECOND_ID : -1;
+  GtkTreeIter iter;
+  char *id = NULL;
+
+  if (id_column < 0 || path == NULL || comparer->self->tree == NULL ||
+      !gtk_tree_model_get_iter (model, &iter, path))
+    return NULL;
+  gtk_tree_model_get (model, &iter, id_column, &id, -1);
+  KaPerson *person = id != NULL ? ka_tree_find (comparer->self->tree, id) : NULL;
+  g_free (id);
+  return person;
+}
+
+/* The relative under the pointer, at a position among the rows. */
+static KaPerson *
+comparison_relative_at (Comparer *comparer, int x, int y)
+{
+  GtkTreePath *path = NULL;
+  GtkTreeViewColumn *column = NULL;
+  KaPerson *person = NULL;
+
+  if (gtk_tree_view_get_path_at_pos (GTK_TREE_VIEW (comparer->view), x, y, &path, &column,
+                                     NULL, NULL))
+    person = comparison_relative (comparer, path, column);
+  g_clear_pointer (&path, gtk_tree_path_free);
+  return person;
+}
+
+/* Opens a relative in the tree. The comparison is put away as that is
+ * done, and comes back on the same two records when it is asked for. */
+static void
+comparison_follow (Comparer *comparer, KaPerson *person)
+{
+  navigate_later (comparer->self, person);
+}
+
+/* Enter or Space on a relative. Mouse clicks are handled below instead, as
+ * they are in the relatives panel. */
+static void
+on_comparison_row_activated (GtkTreeView *view, GtkTreePath *path, GtkTreeViewColumn *column,
+                             gpointer user_data)
+{
+  (void) view;
+  Comparer *comparer = user_data;
+  GdkEvent *event = gtk_get_current_event ();
+  gboolean from_mouse = event != NULL && (event->type == GDK_BUTTON_PRESS ||
+                                          event->type == GDK_2BUTTON_PRESS ||
+                                          event->type == GDK_3BUTTON_PRESS ||
+                                          event->type == GDK_BUTTON_RELEASE);
+  g_clear_pointer (&event, gdk_event_free);
+  if (from_mouse)
+    return;
+
+  KaPerson *person = comparison_relative (comparer, path, column);
+  if (person != NULL)
+    comparison_follow (comparer, person);
+}
+
+static gboolean
+on_comparison_button_press (GtkWidget *widget, GdkEventButton *event, gpointer user_data)
+{
+  Comparer *comparer = user_data;
+
+  if (event->button != GDK_BUTTON_PRIMARY ||
+      event->window != gtk_tree_view_get_bin_window (GTK_TREE_VIEW (widget)))
+    return FALSE;
+
+  /* One double-click opens one person. */
+  comparer->pressed = event->type == GDK_BUTTON_PRESS
+    ? comparison_relative_at (comparer, (int) event->x, (int) event->y) : NULL;
+  return FALSE;
+}
+
+static gboolean
+on_comparison_button_release (GtkWidget *widget, GdkEventButton *event, gpointer user_data)
+{
+  Comparer *comparer = user_data;
+
+  if (event->button != GDK_BUTTON_PRIMARY ||
+      event->window != gtk_tree_view_get_bin_window (GTK_TREE_VIEW (widget)))
+    return FALSE;
+
+  KaPerson *pressed = comparer->pressed;
+  comparer->pressed = NULL;
+  if (pressed != NULL &&
+      pressed == comparison_relative_at (comparer, (int) event->x, (int) event->y))
+    comparison_follow (comparer, pressed);
+  return FALSE;
+}
+
+/* The pointer shows which cells can be followed: the people, not the dates
+ * or the sources. */
+static gboolean
+on_comparison_motion (GtkWidget *widget, GdkEventMotion *event, gpointer user_data)
+{
+  Comparer *comparer = user_data;
+  GdkWindow *rows = gtk_tree_view_get_bin_window (GTK_TREE_VIEW (widget));
+
+  if (event->window != rows)
+    return FALSE;
+
+  GdkCursor *cursor = comparison_relative_at (comparer, (int) event->x, (int) event->y) != NULL
+    ? gdk_cursor_new_from_name (gdk_window_get_display (rows), "pointer") : NULL;
+  gdk_window_set_cursor (rows, cursor);
+  g_clear_object (&cursor);
+  return FALSE;
+}
+
+/* Pointing at a relative says that a click opens them; pointing at a
+ * source shows it in full. */
+static gboolean
+on_comparison_query_tooltip (GtkWidget *widget, int x, int y, gboolean keyboard,
+                             GtkTooltip *tooltip, gpointer user_data)
+{
+  Comparer *comparer = user_data;
+  GtkTreeView *view = GTK_TREE_VIEW (widget);
+  GtkTreeModel *model;
+  GtkTreePath *path = NULL;
+  GtkTreeViewColumn *column = NULL;
+  GtkTreeIter iter;
+  gboolean shown = FALSE;
+
+  if (!gtk_tree_view_get_tooltip_context (view, &x, &y, keyboard, &model, &path, &iter))
+    return FALSE;
+  if (keyboard)
+    gtk_tree_view_get_cursor (view, NULL, &column);
+  else
+    gtk_tree_view_get_path_at_pos (view, x, y, NULL, &column, NULL, NULL);
+
+  KaPerson *person = comparison_relative (comparer, path, column);
+  char *source = NULL;
+  gtk_tree_model_get (model, &iter, KA_COMPARISON_TOOLTIP, &source, -1);
+  if (person != NULL)
+    {
+      char *who = person_text (person);
+      char *text = g_strdup_printf ("Open %s in the tree", who);
+      gtk_tooltip_set_text (tooltip, text);
+      gtk_tree_view_set_tooltip_cell (view, tooltip, path, column, NULL);
+      shown = TRUE;
+      g_free (text);
+      g_free (who);
+    }
+  else if (source != NULL)
+    {
+      gtk_tooltip_set_markup (tooltip, source);
+      gtk_tree_view_set_tooltip_row (view, tooltip, path);
+      shown = TRUE;
+    }
+  g_free (source);
+  gtk_tree_path_free (path);
+  return shown;
+}
+
+static void
+on_comparer_destroy (GtkWidget *dialog, gpointer user_data)
+{
+  (void) dialog;
+  Comparer *comparer = user_data;
+  if (comparer->self->comparer == comparer)
+    comparer->self->comparer = NULL;
+  g_clear_object (&comparer->store);
+  g_free (comparer);
+}
+
+static void
+close_comparison (KaWindow *self)
+{
+  if (self->comparer != NULL)
+    gtk_widget_destroy (self->comparer->dialog);
+}
+
+static void
+embolden_difference (GtkTreeViewColumn *column, GtkCellRenderer *cell, GtkTreeModel *model,
+                     GtkTreeIter *iter, gpointer user_data)
+{
+  (void) column;
+  (void) user_data;
+  gboolean different = FALSE;
+
+  gtk_tree_model_get (model, iter, KA_COMPARISON_DIFFERENT, &different, -1);
+  g_object_set (cell, "weight", different ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL, NULL);
+}
+
+/* A column for one of the two records, headed by the record itself. */
+static void
+add_comparison_column (Comparer *comparer, int side, const GdkRGBA *flag)
+{
+  int first = side == 0 ? KA_COMPARISON_FIRST_NAME : KA_COMPARISON_SECOND_NAME;
+  GtkTreeViewColumn *column = add_person_column (GTK_TREE_VIEW (comparer->view), first,
+                                                 first + 1, first + 2, first + 3);
+  GList *cells = gtk_cell_layout_get_cells (GTK_CELL_LAYOUT (column));
+
+  /* A cell that can be activated takes the keyboard: the arrow keys move
+   * between the two records of a row as well as between the rows. */
+  g_object_set (cells->data, "cell-background-rgba", flag,
+                "mode", GTK_CELL_RENDERER_MODE_ACTIVATABLE, NULL);
+  gtk_tree_view_column_add_attribute (column, cells->data, "cell-background-set",
+                                      KA_COMPARISON_DIFFERENT);
+  g_list_free (cells);
+
+  /* The record ID is at the end, and is what tells two namesakes apart. */
+  GtkWidget *heading = gtk_label_new (NULL);
+  gtk_label_set_xalign (GTK_LABEL (heading), 0.0f);
+  gtk_label_set_ellipsize (GTK_LABEL (heading), PANGO_ELLIPSIZE_MIDDLE);
+  gtk_widget_set_margin_start (heading, 6);
+  gtk_widget_show (heading);
+  gtk_tree_view_column_set_widget (column, heading);
+  comparer->headings[side] = heading;
+}
+
+static void
+show_comparison (KaWindow *self, KaLineup *lineup)
+{
+  GPtrArray *records = comparable_records (lineup);
+  if (records->len < 2)
+    {
+      g_ptr_array_unref (records);
+      return;
+    }
+  close_comparison (self);
+
+  Comparer *comparer = g_new0 (Comparer, 1);
+  comparer->self = self;
+  comparer->place = lineup->place->person;
+  comparer->sides[0] = g_ptr_array_index (records, 0);
+  comparer->sides[1] = g_ptr_array_index (records, 1);
+
+  /* The pair it was last compared on, if both are still lined up. The
+   * records are only looked for, never read: they may be long gone. */
+  KaPerson **last = g_hash_table_lookup (self->compared, comparer->place);
+  if (last != NULL && last[0] != last[1] && g_ptr_array_find (records, last[0], NULL) &&
+      g_ptr_array_find (records, last[1], NULL))
+    {
+      comparer->sides[0] = last[0];
+      comparer->sides[1] = last[1];
+    }
+  remember_compared (comparer);
+  comparer->store = gtk_tree_store_new (KA_COMPARISON_N_COLUMNS,
+                                        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                                        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                                        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                                        G_TYPE_BOOLEAN, G_TYPE_STRING);
+  self->comparer = comparer;
+
+  comparer->dialog = g_object_new (GTK_TYPE_DIALOG,
+                                   "use-header-bar", TRUE,
+                                   "title", "Compare Households",
+                                   "transient-for", self->window,
+                                   "modal", TRUE,
+                                   "destroy-with-parent", TRUE,
+                                   NULL);
+  gtk_widget_set_name (comparer->dialog, "comparison");
+  gtk_window_set_default_size (GTK_WINDOW (comparer->dialog), COMPARISON_WIDTH, -1);
+  g_signal_connect (comparer->dialog, "destroy", G_CALLBACK (on_comparer_destroy), comparer);
+
+  char *who = person_text (comparer->place);
+  char *about = g_strdup_printf ("Line-up for %s", who);
+  GtkWidget *header = gtk_dialog_get_header_bar (GTK_DIALOG (comparer->dialog));
+  if (header != NULL)
+    gtk_header_bar_set_subtitle (GTK_HEADER_BAR (header), about);
+  g_free (about);
+  g_free (who);
+
+  /* With more than two records lined up, which two is a choice to make. */
+  GtkWidget *pick = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  for (int side = 0; side < 2; side++)
+    {
+      GtkWidget *picker = gtk_combo_box_text_new ();
+      GtkWidget *label = gtk_label_new_with_mnemonic (side == 0 ? "_Compare" : "_with");
+      for (guint i = 0; i < records->len; i++)
+        {
+          KaPerson *person = g_ptr_array_index (records, i);
+          char *text = person_text (person);
+          gtk_combo_box_text_append (GTK_COMBO_BOX_TEXT (picker), person->id, text);
+          g_free (text);
+        }
+      gtk_widget_set_name (picker, side == 0 ? "comparison-pick-first" : "comparison-pick-second");
+      gtk_label_set_mnemonic_widget (GTK_LABEL (label), picker);
+      g_signal_connect (picker, "changed", G_CALLBACK (on_comparer_picked), comparer);
+      gtk_box_pack_start (GTK_BOX (pick), label, FALSE, FALSE, 0);
+      gtk_box_pack_start (GTK_BOX (pick), picker, FALSE, FALSE, 0);
+      comparer->pickers[side] = picker;
+    }
+  gtk_widget_show_all (pick);
+  gtk_widget_set_no_show_all (pick, TRUE);
+  gtk_widget_set_visible (pick, records->len > 2);
+  g_ptr_array_unref (records);
+
+  comparer->apart = gtk_label_new (NULL);
+  gtk_label_set_xalign (GTK_LABEL (comparer->apart), 0.0f);
+  gtk_label_set_ellipsize (GTK_LABEL (comparer->apart), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_name (comparer->apart, "comparison-apart");
+
+  comparer->summary = left_label ();
+  gtk_widget_set_name (comparer->summary, "comparison-summary");
+  comparer->note = left_label ();
+  gtk_label_set_text (GTK_LABEL (comparer->note),
+                      "Each record\u2019s own parents and siblings, as they were before a "
+                      "record was chosen for this place.");
+  gtk_widget_set_name (comparer->note, "comparison-note");
+  add_class (comparer->note, "dim-label");
+  gtk_widget_set_no_show_all (comparer->note, TRUE);
+
+  /* The rows of the relatives panel, twice over, with what the comparison
+   * makes of each pair at the end. A difference is tinted across the row
+   * and says so in words. */
+  GdkRGBA flag;
+  gdk_rgba_parse (&flag, "rgba(229, 165, 10, 0.2)");
+  comparer->view = gtk_tree_view_new ();
+  gtk_widget_set_name (comparer->view, "comparison-list");
+  GtkTreeView *view = GTK_TREE_VIEW (comparer->view);
+  add_comparison_column (comparer, 0, &flag);
+  add_comparison_column (comparer, 1, &flag);
+
+  GtkCellRenderer *result = gtk_cell_renderer_text_new ();
+  g_object_set (result, "xpad", 12, "ellipsize", PANGO_ELLIPSIZE_END,
+                "cell-background-rgba", &flag, NULL);
+  GtkTreeViewColumn *column = gtk_tree_view_column_new_with_attributes (
+    "Compared", result,
+    "text", KA_COMPARISON_RESULT,
+    "cell-background-set", KA_COMPARISON_DIFFERENT,
+    NULL);
+  gtk_tree_view_column_set_cell_data_func (column, result, embolden_difference, NULL, NULL);
+  gtk_tree_view_column_set_sizing (column, GTK_TREE_VIEW_COLUMN_FIXED);
+  gtk_tree_view_column_set_fixed_width (column, RESULT_WIDTH);
+  gtk_tree_view_append_column (view, column);
+
+  gtk_tree_view_set_headers_visible (view, TRUE);
+  gtk_tree_view_set_show_expanders (view, FALSE);
+  gtk_tree_selection_set_mode (gtk_tree_view_get_selection (view), GTK_SELECTION_NONE);
+  gtk_widget_set_has_tooltip (comparer->view, TRUE);
+  g_signal_connect (view, "test-collapse-row", G_CALLBACK (on_relatives_test_collapse), NULL);
+  g_signal_connect (view, "query-tooltip", G_CALLBACK (on_comparison_query_tooltip), comparer);
+  g_signal_connect (view, "row-activated", G_CALLBACK (on_comparison_row_activated), comparer);
+  g_signal_connect (view, "button-press-event", G_CALLBACK (on_comparison_button_press),
+                    comparer);
+  g_signal_connect (view, "button-release-event", G_CALLBACK (on_comparison_button_release),
+                    comparer);
+  g_signal_connect (view, "motion-notify-event", G_CALLBACK (on_comparison_motion), comparer);
+
+  /* Beside the count of differences, where it costs the rows no room. */
+  const char *how = "Click a relative, or press Enter on one, to open them in the tree";
+  GtkWidget *hint = gtk_label_new (how);
+  gtk_label_set_xalign (GTK_LABEL (hint), 1.0f);
+  gtk_label_set_ellipsize (GTK_LABEL (hint), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_tooltip_text (hint, how);
+  gtk_widget_set_name (hint, "comparison-hint");
+  add_class (hint, "dim-label");
+  GtkWidget *above = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 16);
+  gtk_box_pack_start (GTK_BOX (above), comparer->summary, FALSE, FALSE, 0);
+  gtk_box_pack_end (GTK_BOX (above), hint, TRUE, TRUE, 0);
+
+  GtkWidget *scroller = gtk_scrolled_window_new (NULL, NULL);
+  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroller), GTK_POLICY_NEVER,
+                                  GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_shadow_type (GTK_SCROLLED_WINDOW (scroller), GTK_SHADOW_IN);
+  /* The window opens tall enough for every row, up to a limit, and the rows
+   * scroll beyond that. */
+  gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (scroller), TRUE);
+  gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (scroller),
+                                              MAX_COMPARISON_HEIGHT);
+  gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (scroller), FALSE);
+  gtk_container_add (GTK_CONTAINER (scroller), comparer->view);
+
+  GtkWidget *box = gtk_dialog_get_content_area (GTK_DIALOG (comparer->dialog));
+  gtk_box_set_spacing (GTK_BOX (box), 8);
+  g_object_set (box, "margin", 12, NULL);
+  gtk_box_pack_start (GTK_BOX (box), comparer->apart, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), pick, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), above, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), comparer->note, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), scroller, TRUE, TRUE, 0);
+  gtk_widget_show_all (box);
+
+  comparer_fill (comparer);
+  gtk_widget_grab_focus (comparer->view);
+  gtk_window_present (GTK_WINDOW (comparer->dialog));
+}
+
+static void
+on_compare_clicked (GtkButton *button, gpointer user_data)
+{
+  CardAction *action = user_data;
+  KaLineup *lineup = action_lineup (action, FALSE);
+
+  if (lineup == NULL)
+    return;
+  /* Where the keyboard is again once the comparison is put away. */
+  gtk_widget_grab_focus (GTK_WIDGET (button));
+  show_comparison (action->self, lineup);
+}
+
 static GtkWidget *
 build_lineup (KaWindow *self, KaLineup *lineup)
 {
@@ -2742,6 +3432,25 @@ build_lineup (KaWindow *self, KaLineup *lineup)
     GTK_CONTAINER (cards), gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (scroller)));
 
   GtkWidget *add = build_adder (self, lineup);
+
+  /* Its label gives way in a narrow pane, so that one more button asks for
+   * no more room than the line-up had. */
+  GPtrArray *comparable = comparable_records (lineup);
+  GtkWidget *compare = gtk_button_new ();
+  GtkWidget *compare_label = gtk_label_new_with_mnemonic ("Compare _Households");
+  gtk_label_set_ellipsize (GTK_LABEL (compare_label), PANGO_ELLIPSIZE_END);
+  gtk_container_add (GTK_CONTAINER (compare), compare_label);
+  gtk_widget_set_name (compare, "lineup-compare");
+  gtk_widget_set_sensitive (compare, comparable->len >= 2);
+  gtk_widget_set_tooltip_text (compare, comparable->len >= 2
+                               ? "Set two of these records side by side: the parents, "
+                                 "siblings and life events of each, with the differences "
+                                 "marked"
+                               : "Two records that are in the tree have to be lined up "
+                                 "before their households can be compared");
+  connect_action (compare, G_CALLBACK (on_compare_clicked), self, lineup, G_MAXUINT);
+  g_ptr_array_unref (comparable);
+
   GtkWidget *undo = gtk_button_new_with_mnemonic ("_Undo Choice");
   gtk_widget_set_name (undo, "lineup-undo");
   gtk_widget_set_tooltip_text (undo, "Go back to undecided: the uncertain person returns "
@@ -2760,6 +3469,7 @@ build_lineup (KaWindow *self, KaLineup *lineup)
 
   GtkWidget *actions = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_box_pack_start (GTK_BOX (actions), add, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (actions), compare, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (actions), undo, FALSE, FALSE, 0);
   gtk_box_pack_end (GTK_BOX (actions), discard, FALSE, FALSE, 0);
 
@@ -2825,6 +3535,8 @@ build_lineups (KaWindow *self, KaPerson *person)
     gtk_widget_destroy (l->data);
   g_list_free (old);
   self->lineup_focus = NULL;
+  /* A comparison is of the line-ups as they were. */
+  close_comparison (self);
 
   GPtrArray *lineups = ka_lineups_involving (self->lineups, person);
   for (guint i = 0; i < lineups->len; i++)
@@ -2852,6 +3564,7 @@ install_tree (KaWindow *self, KaTree *tree, const char *path)
   build_lineups (self, NULL);
   sourcer_set_person (self->person_sources, NULL);
   g_hash_table_remove_all (self->reopened);
+  g_hash_table_remove_all (self->compared);
   clear_people (self);
   g_strfreev (self->terms);
   self->terms = NULL;
@@ -3283,6 +3996,7 @@ on_window_destroy (GtkWidget *widget, gpointer user_data)
   (void) widget;
   KaWindow *self = user_data;
   cancel_navigation (self);
+  close_comparison (self);
   if (self->save_id != 0)
     save_session_now (self);
   if (self->hover_id != 0)
@@ -3304,6 +4018,7 @@ ka_window_free (gpointer data)
   g_clear_object (&self->relatives_store);
   g_hash_table_unref (self->rows);
   g_hash_table_unref (self->reopened);
+  g_hash_table_unref (self->compared);
   g_strfreev (self->terms);
   g_ptr_array_unref (self->sourcers);
   g_ptr_array_unref (self->fits);
@@ -3326,6 +4041,7 @@ ka_window_new (GtkApplication *application)
   KaWindow *self = g_new0 (KaWindow, 1);
   self->rows = g_hash_table_new (NULL, NULL);
   self->reopened = g_hash_table_new (NULL, NULL);
+  self->compared = g_hash_table_new_full (NULL, NULL, NULL, g_free);
   self->sourcers = g_ptr_array_new ();
   self->fits = g_ptr_array_new ();
   install_style ();
@@ -3448,6 +4164,12 @@ KaChart *
 ka_window_get_chart (KaWindow *self)
 {
   return self->chart;
+}
+
+GtkWidget *
+ka_window_get_comparison (KaWindow *self)
+{
+  return self->comparer != NULL ? self->comparer->dialog : NULL;
 }
 
 GtkWidget *

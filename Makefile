@@ -10,7 +10,7 @@ GLIB_LIBS := $(shell $(PKG_CONFIG) --libs gio-2.0)
 GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0)
 GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0) -lm
 
-MODEL_SRC := src/model.c src/kinship.c src/session.c src/lineup.c src/source.c
+MODEL_SRC := src/model.c src/kinship.c src/session.c src/lineup.c src/source.c src/compare.c
 UI_SRC := src/chart.c src/personcell.c src/window.c
 HEADERS := $(wildcard src/*.h)
 

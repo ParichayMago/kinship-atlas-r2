@@ -28,6 +28,31 @@ enum {
   KA_RELATIVES_N_COLUMNS
 };
 
+/* Columns of the comparison model: a row is one relative or one detail of a
+ * life, as each of the two records has it, or one source, which is on the
+ * side of its record with the other side blank. Section heading rows have no
+ * names. */
+enum {
+  KA_COMPARISON_FIRST_NAME,     /* the relative's name, what is recorded of the
+                                 * event, or the year of the source; a dash
+                                 * where the record has nothing to compare */
+  KA_COMPARISON_FIRST_YEAR,
+  KA_COMPARISON_FIRST_ID,
+  KA_COMPARISON_FIRST_DETAIL,   /* the relationship, which detail of a life
+                                 * this is, or the note of the source; the
+                                 * section title for a heading */
+  KA_COMPARISON_SECOND_NAME,
+  KA_COMPARISON_SECOND_YEAR,
+  KA_COMPARISON_SECOND_ID,
+  KA_COMPARISON_SECOND_DETAIL,
+  KA_COMPARISON_RESULT,         /* what the two sides make together: "= Same
+                                 * record", "\u2260 Only I5"; for a source, the
+                                 * record it sits with: "Attached to I1" */
+  KA_COMPARISON_DIFFERENT,      /* gboolean: the row is a difference */
+  KA_COMPARISON_TOOLTIP,        /* markup: a source in full, or NULL */
+  KA_COMPARISON_N_COLUMNS
+};
+
 KaWindow *ka_window_new (GtkApplication *application);
 GtkWindow *ka_window_get_window (KaWindow *self);
 
@@ -70,6 +95,18 @@ KaChart *ka_window_get_chart (KaWindow *self);
  * of the card's record. Once a record is chosen, the line-up's sources are
  * counted and listed among that record's own. */
 GtkWidget *ka_window_get_person_heading (KaWindow *self);
+/* The window that a line-up's "lineup-compare" button opens, or NULL when
+ * none is open: two records of the line-up side by side. It holds a
+ * "comparison-list" with the columns of the comparison model, whose first
+ * two columns are headed by labels naming the records compared; at the
+ * top a "comparison-apart", one line on what tells the two apart, with the
+ * same in its tooltip; a "comparison-summary" counting the differences; a
+ * "comparison-note"; and, shown when the line-up has more than two records
+ * to pick from,
+ * "comparison-pick-first" and "comparison-pick-second", whose IDs are record
+ * IDs. A click on a parent or sibling in the list, or activating the row in
+ * that record's column, selects that person and closes the window. */
+GtkWidget *ka_window_get_comparison (KaWindow *self);
 /* The notice currently shown above the tree, or NULL. */
 const char *ka_window_get_notice (KaWindow *self);
 
