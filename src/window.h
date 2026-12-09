@@ -1,0 +1,53 @@
+#ifndef KA_WINDOW_H
+#define KA_WINDOW_H
+
+#include <gtk/gtk.h>
+
+#include "chart.h"
+#include "model.h"
+
+typedef struct _KaWindow KaWindow;
+
+/* Columns of the people list model. */
+enum {
+  KA_PEOPLE_PERSON,   /* KaPerson* */
+  KA_PEOPLE_NAME,
+  KA_PEOPLE_YEAR,     /* shown beside the name: "b. 1850" */
+  KA_PEOPLE_ID,
+  KA_PEOPLE_SEARCH,
+  KA_PEOPLE_N_COLUMNS
+};
+
+/* Columns of the relatives model. Group heading rows have no person. */
+enum {
+  KA_RELATIVES_PERSON,   /* KaPerson*, or NULL for a group heading */
+  KA_RELATIVES_NAME,     /* NULL for a group heading */
+  KA_RELATIVES_YEAR,     /* shown beside the name: "b. 1850" */
+  KA_RELATIVES_ID,
+  KA_RELATIVES_LABEL,    /* relationship, or the group title for headings */
+  KA_RELATIVES_N_COLUMNS
+};
+
+KaWindow *ka_window_new (GtkApplication *application);
+GtkWindow *ka_window_get_window (KaWindow *self);
+
+/* Replaces the open tree. On failure the current tree stays open and the
+ * problem is shown in the window. Opening the tree that was open last goes
+ * back to the person who was selected in it. */
+gboolean ka_window_open_path (KaWindow *self, const char *path);
+/* Reopens the tree that was open when the viewer was last used, and the
+ * person who was selected in it. Returns FALSE when nothing was remembered or
+ * the tree can no longer be opened. */
+gboolean ka_window_restore_session (KaWindow *self);
+void ka_window_select_person (KaWindow *self, KaPerson *person);
+void ka_window_set_search (KaWindow *self, const char *text);
+
+KaTree *ka_window_get_tree (KaWindow *self);
+KaPerson *ka_window_get_selected (KaWindow *self);
+GtkTreeView *ka_window_get_people_view (KaWindow *self);
+GtkTreeView *ka_window_get_relatives_view (KaWindow *self);
+KaChart *ka_window_get_chart (KaWindow *self);
+/* The notice currently shown above the tree, or NULL. */
+const char *ka_window_get_notice (KaWindow *self);
+
+#endif
