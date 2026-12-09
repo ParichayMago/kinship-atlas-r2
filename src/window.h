@@ -47,6 +47,15 @@ KaPerson *ka_window_get_selected (KaWindow *self);
 GtkTreeView *ka_window_get_people_view (KaWindow *self);
 GtkTreeView *ka_window_get_relatives_view (KaWindow *self);
 KaChart *ka_window_get_chart (KaWindow *self);
+/* The heading above the chart: the selected person's name and facts, the
+ * button that marks them as uncertain ("mark-uncertain"), and the line-ups
+ * they appear in. Each line-up is a widget named "lineup-" and the uncertain
+ * person's record ID; each record in it is a card named "candidate-" and its
+ * record ID. Once a record is chosen the other cards are hidden, and named
+ * on the "lineup-ruled-out" button that shows them again. A card's
+ * "candidate-relatives" button has a popover holding a
+ * "relatives-list" with the columns of the relatives model. */
+GtkWidget *ka_window_get_person_heading (KaWindow *self);
 /* The notice currently shown above the tree, or NULL. */
 const char *ka_window_get_notice (KaWindow *self);
 

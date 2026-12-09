@@ -5,6 +5,13 @@
 
 typedef enum { KA_SEX_UNKNOWN, KA_SEX_MALE, KA_SEX_FEMALE } KaSex;
 
+/* Whether a record's place in the tree is in doubt. */
+typedef enum {
+  KA_STANDING_SETTLED,
+  KA_STANDING_UNCERTAIN,  /* marked uncertain and not yet decided: a placeholder */
+  KA_STANDING_RULED_OUT   /* another record was chosen to stand in its place */
+} KaStanding;
+
 typedef struct _KaPerson KaPerson;
 typedef struct _KaFamily KaFamily;
 
@@ -15,6 +22,7 @@ struct _KaPerson {
   char *name;                  /* display name, never NULL */
   char *name_key;              /* case-folded name, NULL when no name is recorded */
   KaSex sex;                   /* from SEX, else from a HUSB/WIFE role, else unknown */
+  KaStanding standing;
   char *birth_date;            /* as written in the file, or NULL */
   char *birth_place;
   char *death_date;
@@ -24,6 +32,13 @@ struct _KaPerson {
   GPtrArray *parent_families;  /* KaFamily*, families this person is a child of */
   GPtrArray *own_families;     /* KaFamily*, families this person is a partner in */
   guint index;                 /* position in the file */
+
+  /* The links and sex exactly as the file has them. The fields above differ
+   * from these once records stand in for one another: see
+   * ka_tree_set_occupants. */
+  GPtrArray *recorded_parent_families;
+  GPtrArray *recorded_own_families;
+  KaSex recorded_sex;
 
   /* Parser state, empty once the tree is linked. */
   GPtrArray *famc_ids;
@@ -38,6 +53,8 @@ struct _KaFamily {
   char *id;
   GPtrArray *partners;         /* KaPerson* */
   GPtrArray *children;         /* KaPerson* */
+  GPtrArray *recorded_partners;  /* as the file has them */
+  GPtrArray *recorded_children;
 
   GPtrArray *husband_ids;
   GPtrArray *wife_ids;
@@ -59,6 +76,19 @@ void ka_tree_free (KaTree *tree);
 
 KaPerson *ka_tree_find (KaTree *tree, const char *id);
 
+/* The record a remembered ID, name and birth date belong to, or NULL when
+ * that cannot be said with confidence. The ID decides, unless the name and
+ * birth date show that the ID now belongs to somebody else. `name` and
+ * `birth_date` are NULL when none was recorded. */
+KaPerson *ka_tree_recognise (KaTree *tree, const char *id, const char *name,
+                             const char *birth_date);
+
+/* Lets records stand in other records' places. `occupants` maps a KaPerson*
+ * to the KaPerson* that takes over its place: its parents, partners and
+ * children. A record whose place is taken keeps none of those. Everyone not
+ * in the table stays where the file puts them; NULL puts everyone back. */
+void ka_tree_set_occupants (KaTree *tree, GHashTable *occupants);
+
 /* The form of a name used to compare names: case-folded, with accents
  * written the same way however the file encoded them. */
 char *ka_name_key (const char *name);
@@ -68,6 +98,9 @@ GPtrArray *ka_tree_namesakes (KaTree *tree, KaPerson *person);
 
 /* "1850–1912", "b. 1850", "d. 1912", or NULL when no year is recorded. */
 char *ka_person_lifespan (const KaPerson *person);
+/* The lifespan, followed by "uncertain" or "ruled out" for a record whose
+ * place is in doubt: "b. 1850 · uncertain". NULL when there is neither. */
+char *ka_person_caption (const KaPerson *person);
 
 int ka_date_year (const char *date);
 /* "ABT 12 JAN 1850" -> "about 12 Jan 1850". */

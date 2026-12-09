@@ -98,64 +98,11 @@ ka_session_is_for (const KaSession *session, const char *path)
   return same;
 }
 
-static gboolean
-same_name (const KaSession *session, const KaPerson *person)
-{
-  if (session->person_name == NULL || person->name_key == NULL)
-    return session->person_name == NULL && person->name_key == NULL;
-  char *key = ka_name_key (session->person_name);
-  gboolean same = strcmp (key, person->name_key) == 0;
-  g_free (key);
-  return same;
-}
-
-static gboolean
-same_birth (const KaSession *session, const KaPerson *person)
-{
-  return g_strcmp0 (session->person_birth, person->birth_date) == 0;
-}
-
 KaPerson *
 ka_session_find_person (const KaSession *session, KaTree *tree)
 {
-  if (session == NULL || session->person_id == NULL)
+  if (session == NULL)
     return NULL;
-
-  /* The usual case: the same ID still carries the same name and birth date. */
-  KaPerson *by_id = ka_tree_find (tree, session->person_id);
-  if (by_id != NULL && same_name (session, by_id) && same_birth (session, by_id))
-    return by_id;
-
-  /* Something changed. A program that rewrites a file may renumber it, so
-   * that the ID now belongs to someone else: possibly the other of two
-   * namesakes. If exactly one record has the remembered name and birth date,
-   * that record is the person. */
-  KaPerson *match = NULL;
-  guint matches = 0;
-  for (guint i = 0; i < tree->people->len; i++)
-    {
-      KaPerson *person = g_ptr_array_index (tree->people, i);
-      if (same_name (session, person) && same_birth (session, person))
-        {
-          match = person;
-          matches++;
-        }
-    }
-  if (matches == 1)
-    return match;
-
-  /* Otherwise the record itself may have been edited. Trust the ID while it
-   * still agrees on a recorded birth date, or on the name without the birth
-   * years disagreeing: a namesake born in another year is someone else. */
-  if (by_id != NULL && matches == 0)
-    {
-      int then = ka_date_year (session->person_birth);
-      int now = by_id->birth_year;
-      if (session->person_birth != NULL && same_birth (session, by_id))
-        return by_id;
-      if (same_name (session, by_id) && (then == 0 || now == 0 || then == now))
-        return by_id;
-    }
-
-  return NULL;
+  return ka_tree_recognise (tree, session->person_id, session->person_name,
+                            session->person_birth);
 }

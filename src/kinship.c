@@ -583,3 +583,66 @@ ka_relatives (KaPerson *focus)
   g_ptr_array_sort (builder.relatives, compare_relatives);
   return builder.relatives;
 }
+
+/* How many generations above (`up`) or below the people in `start` `person`
+ * is, or 0 when not at all. `start` is used up. */
+static int
+generations_to (GPtrArray *start, KaPerson *person, gboolean up)
+{
+  GHashTable *seen = g_hash_table_new (NULL, NULL);
+  GPtrArray *level = start;
+  int found = 0;
+
+  for (int depth = 1; level->len > 0 && found == 0; depth++)
+    {
+      GPtrArray *next = g_ptr_array_new ();
+      for (guint i = 0; i < level->len && found == 0; i++)
+        {
+          KaPerson *relative = g_ptr_array_index (level, i);
+          if (relative == person)
+            found = depth;
+          else if (g_hash_table_add (seen, relative))
+            {
+              GPtrArray *beyond = up ? parents_of (relative) : children_of (relative);
+              g_ptr_array_extend_and_steal (next, beyond);
+            }
+        }
+      g_ptr_array_unref (level);
+      level = next;
+    }
+
+  g_ptr_array_unref (level);
+  g_hash_table_unref (seen);
+  return found;
+}
+
+char *
+ka_place_lineage (KaPerson *place, KaPerson *person)
+{
+  /* The place is the families the file puts `place` in. Their other members
+   * are as they stand now, which may be records chosen for other places. */
+  GPtrArray *parents = g_ptr_array_new ();
+  GPtrArray *children = g_ptr_array_new ();
+
+  for (guint i = 0; i < place->recorded_parent_families->len; i++)
+    {
+      KaFamily *family = g_ptr_array_index (place->recorded_parent_families, i);
+      for (guint j = 0; j < family->partners->len; j++)
+        g_ptr_array_add (parents, g_ptr_array_index (family->partners, j));
+    }
+  for (guint i = 0; i < place->recorded_own_families->len; i++)
+    {
+      KaFamily *family = g_ptr_array_index (place->recorded_own_families, i);
+      for (guint j = 0; j < family->children->len; j++)
+        g_ptr_array_add (children, g_ptr_array_index (family->children, j));
+    }
+
+  int up = generations_to (parents, person, TRUE);
+  int down = generations_to (children, person, FALSE);
+
+  if (up == 0 && down == 0)
+    return NULL;
+  if (up != 0 && (down == 0 || up <= down))
+    return blood_label (up, 0, person->sex, FALSE);
+  return blood_label (0, down, person->sex, FALSE);
+}

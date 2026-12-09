@@ -126,6 +126,23 @@ ka_person_lifespan (const KaPerson *person)
   return result;
 }
 
+char *
+ka_person_caption (const KaPerson *person)
+{
+  char *lifespan = ka_person_lifespan (person);
+  const char *standing = person->standing == KA_STANDING_UNCERTAIN ? "uncertain"
+                       : person->standing == KA_STANDING_RULED_OUT ? "ruled out" : NULL;
+
+  if (standing == NULL)
+    return lifespan;
+  if (lifespan == NULL)
+    return g_strdup (standing);
+
+  char *caption = g_strdup_printf ("%s \u00b7 %s", lifespan, standing);
+  g_free (lifespan);
+  return caption;
+}
+
 /* ---- records ----------------------------------------------------------- */
 
 static void
@@ -143,6 +160,8 @@ person_free (gpointer data)
   g_free (p->surname);
   g_ptr_array_unref (p->parent_families);
   g_ptr_array_unref (p->own_families);
+  g_ptr_array_unref (p->recorded_parent_families);
+  g_ptr_array_unref (p->recorded_own_families);
   g_ptr_array_unref (p->famc_ids);
   g_ptr_array_unref (p->fams_ids);
   g_free (p);
@@ -155,6 +174,8 @@ family_free (gpointer data)
   g_free (f->id);
   g_ptr_array_unref (f->partners);
   g_ptr_array_unref (f->children);
+  g_ptr_array_unref (f->recorded_partners);
+  g_ptr_array_unref (f->recorded_children);
   g_ptr_array_unref (f->husband_ids);
   g_ptr_array_unref (f->wife_ids);
   g_ptr_array_unref (f->child_ids);
@@ -339,6 +360,8 @@ begin_record (Parser *parser, const char *xref, const char *tag, guint line_no)
       p->id = g_strdup (xref);
       p->parent_families = g_ptr_array_new ();
       p->own_families = g_ptr_array_new ();
+      p->recorded_parent_families = g_ptr_array_new ();
+      p->recorded_own_families = g_ptr_array_new ();
       p->famc_ids = g_ptr_array_new_with_free_func (g_free);
       p->fams_ids = g_ptr_array_new_with_free_func (g_free);
       p->index = tree->people->len;
@@ -359,6 +382,8 @@ begin_record (Parser *parser, const char *xref, const char *tag, guint line_no)
       f->id = g_strdup (xref);
       f->partners = g_ptr_array_new ();
       f->children = g_ptr_array_new ();
+      f->recorded_partners = g_ptr_array_new ();
+      f->recorded_children = g_ptr_array_new ();
       f->husband_ids = g_ptr_array_new_with_free_func (g_free);
       f->wife_ids = g_ptr_array_new_with_free_func (g_free);
       f->child_ids = g_ptr_array_new_with_free_func (g_free);
@@ -514,6 +539,14 @@ array_contains (GPtrArray *array, gconstpointer item)
 }
 
 static void
+copy_pointers (GPtrArray *to, GPtrArray *from)
+{
+  g_ptr_array_set_size (to, 0);
+  for (guint i = 0; i < from->len; i++)
+    g_ptr_array_add (to, g_ptr_array_index (from, i));
+}
+
+static void
 link_partner (KaTree *tree, KaFamily *family, KaPerson *person)
 {
   if (array_contains (family->children, person))
@@ -629,6 +662,158 @@ finish_tree (KaTree *tree)
       if (p->sex == KA_SEX_UNKNOWN && p->husband_role != p->wife_role)
         p->sex = p->husband_role ? KA_SEX_MALE : KA_SEX_FEMALE;
     }
+
+  /* Keep the tree as the file has it, to go back to after records have
+   * stood in for one another. */
+  for (guint i = 0; i < tree->families->len; i++)
+    {
+      KaFamily *f = g_ptr_array_index (tree->families, i);
+      copy_pointers (f->recorded_partners, f->partners);
+      copy_pointers (f->recorded_children, f->children);
+    }
+  for (guint i = 0; i < tree->people->len; i++)
+    {
+      KaPerson *p = g_ptr_array_index (tree->people, i);
+      copy_pointers (p->recorded_parent_families, p->parent_families);
+      copy_pointers (p->recorded_own_families, p->own_families);
+      p->recorded_sex = p->sex;
+    }
+}
+
+/* ---- records standing in for one another ------------------------------- */
+
+static KaPerson *
+occupant_of (GHashTable *occupants, KaPerson *person)
+{
+  KaPerson *occupant = occupants != NULL ? g_hash_table_lookup (occupants, person) : NULL;
+  return occupant != NULL ? occupant : person;
+}
+
+void
+ka_tree_set_occupants (KaTree *tree, GHashTable *occupants)
+{
+  for (guint i = 0; i < tree->families->len; i++)
+    {
+      KaFamily *f = g_ptr_array_index (tree->families, i);
+      g_ptr_array_set_size (f->partners, 0);
+      g_ptr_array_set_size (f->children, 0);
+
+      for (guint j = 0; j < f->recorded_partners->len; j++)
+        {
+          KaPerson *partner = occupant_of (occupants, g_ptr_array_index (f->recorded_partners, j));
+          if (!array_contains (f->partners, partner))
+            g_ptr_array_add (f->partners, partner);
+        }
+      /* Nobody is their own parent within one family: a record standing in
+       * for a partner is not also listed among that family's children. */
+      for (guint j = 0; j < f->recorded_children->len; j++)
+        {
+          KaPerson *child = occupant_of (occupants, g_ptr_array_index (f->recorded_children, j));
+          if (!array_contains (f->partners, child) && !array_contains (f->children, child))
+            g_ptr_array_add (f->children, child);
+        }
+    }
+
+  for (guint i = 0; i < tree->people->len; i++)
+    {
+      KaPerson *p = g_ptr_array_index (tree->people, i);
+      g_ptr_array_set_size (p->parent_families, 0);
+      g_ptr_array_set_size (p->own_families, 0);
+      p->sex = p->recorded_sex;
+    }
+
+  /* Each record's own families come first, then those of the places it has
+   * taken over. */
+  for (int taken = 0; taken <= 1; taken++)
+    for (guint i = 0; i < tree->people->len; i++)
+      {
+        KaPerson *place = g_ptr_array_index (tree->people, i);
+        KaPerson *p = occupant_of (occupants, place);
+        if ((p != place) != taken)
+          continue;
+
+        for (guint j = 0; j < place->recorded_parent_families->len; j++)
+          {
+            KaFamily *f = g_ptr_array_index (place->recorded_parent_families, j);
+            if (array_contains (f->children, p) && !array_contains (p->parent_families, f))
+              g_ptr_array_add (p->parent_families, f);
+          }
+        for (guint j = 0; j < place->recorded_own_families->len; j++)
+          {
+            KaFamily *f = g_ptr_array_index (place->recorded_own_families, j);
+            if (array_contains (f->partners, p) && !array_contains (p->own_families, f))
+              g_ptr_array_add (p->own_families, f);
+          }
+
+        /* A HUSB or WIFE role belongs to the place, so it says something
+         * about whoever stands there. */
+        if (taken && p->sex == KA_SEX_UNKNOWN && place->husband_role != place->wife_role)
+          p->sex = place->husband_role ? KA_SEX_MALE : KA_SEX_FEMALE;
+      }
+}
+
+/* ---- recognising a remembered record ----------------------------------- */
+
+static gboolean
+same_name (const char *name, const KaPerson *person)
+{
+  if (name == NULL || person->name_key == NULL)
+    return name == NULL && person->name_key == NULL;
+  char *key = ka_name_key (name);
+  gboolean same = strcmp (key, person->name_key) == 0;
+  g_free (key);
+  return same;
+}
+
+static gboolean
+same_birth (const char *birth_date, const KaPerson *person)
+{
+  return g_strcmp0 (birth_date, person->birth_date) == 0;
+}
+
+KaPerson *
+ka_tree_recognise (KaTree *tree, const char *id, const char *name, const char *birth_date)
+{
+  if (id == NULL)
+    return NULL;
+
+  /* The usual case: the same ID still carries the same name and birth date. */
+  KaPerson *by_id = ka_tree_find (tree, id);
+  if (by_id != NULL && same_name (name, by_id) && same_birth (birth_date, by_id))
+    return by_id;
+
+  /* Something changed. A program that rewrites a file may renumber it, so
+   * that the ID now belongs to someone else: possibly the other of two
+   * namesakes. If exactly one record has the remembered name and birth date,
+   * that record is the person. */
+  KaPerson *match = NULL;
+  guint matches = 0;
+  for (guint i = 0; i < tree->people->len; i++)
+    {
+      KaPerson *person = g_ptr_array_index (tree->people, i);
+      if (same_name (name, person) && same_birth (birth_date, person))
+        {
+          match = person;
+          matches++;
+        }
+    }
+  if (matches == 1)
+    return match;
+
+  /* Otherwise the record itself may have been edited. Trust the ID while it
+   * still agrees on a recorded birth date, or on the name without the birth
+   * years disagreeing: a namesake born in another year is someone else. */
+  if (by_id != NULL && matches == 0)
+    {
+      int then = ka_date_year (birth_date);
+      int now = by_id->birth_year;
+      if (birth_date != NULL && same_birth (birth_date, by_id))
+        return by_id;
+      if (same_name (name, by_id) && (then == 0 || now == 0 || then == now))
+        return by_id;
+    }
+
+  return NULL;
 }
 
 /* GEDCOM files are usually UTF-8, but older exports use UTF-16 or a

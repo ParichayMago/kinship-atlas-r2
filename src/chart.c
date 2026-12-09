@@ -434,15 +434,34 @@ on_draw (GtkWidget *widget, cairo_t *cr, gpointer user_data)
       Node *node = &g_array_index (chart->nodes, Node, i);
       gboolean hover = (int) i == chart->hover && !node->focus;
 
+      /* A placeholder for an uncertain person, and a record that was ruled
+       * out, are outlined with dashes: neither is a settled part of the tree. */
+      gboolean unsettled = node->person->standing != KA_STANDING_SETTLED;
+
       rounded_rectangle (cr, node->x + 0.5, node->y + 0.5, BOX_W - 1, chart->box_h - 1, RADIUS);
       gdk_cairo_set_source_rgba (cr, node->focus ? &accent : hover ? &hover_fill : &fill);
       cairo_fill_preserve (cr);
-      gdk_cairo_set_source_rgba (cr, node->focus || hover ? &accent : &border);
-      cairo_set_line_width (cr, 1.0);
-      cairo_stroke (cr);
+      if (unsettled)
+        {
+          const double dashes[] = { 5.0, 4.0 };
+          cairo_new_path (cr);
+          rounded_rectangle (cr, node->x + 2.5, node->y + 2.5, BOX_W - 5, chart->box_h - 5,
+                             RADIUS - 2);
+          gdk_cairo_set_source_rgba (cr, node->focus ? &accent_text : hover ? &accent : &detail);
+          cairo_set_dash (cr, dashes, G_N_ELEMENTS (dashes), 0.0);
+          cairo_set_line_width (cr, 1.5);
+          cairo_stroke (cr);
+          cairo_set_dash (cr, NULL, 0, 0.0);
+        }
+      else
+        {
+          gdk_cairo_set_source_rgba (cr, node->focus || hover ? &accent : &border);
+          cairo_set_line_width (cr, 1.0);
+          cairo_stroke (cr);
+        }
 
       char *name = g_markup_printf_escaped ("<b>%s</b>", node->person->name);
-      char *lifespan = ka_person_lifespan (node->person);
+      char *lifespan = ka_person_caption (node->person);
       int name_h, detail_h = 0;
 
       pango_layout_set_markup (layout, name, -1);
@@ -578,7 +597,7 @@ on_query_tooltip (GtkWidget *widget, int x, int y, gboolean keyboard,
     return FALSE;
 
   Node *node = &g_array_index (chart->nodes, Node, index);
-  char *lifespan = ka_person_lifespan (node->person);
+  char *lifespan = ka_person_caption (node->person);
   char *text = lifespan != NULL
     ? g_strdup_printf ("%s\n%s \u00b7 record %s", node->person->name, lifespan, node->person->id)
     : g_strdup_printf ("%s\nRecord %s", node->person->name, node->person->id);

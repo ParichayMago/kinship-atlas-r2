@@ -1,7 +1,8 @@
 #!/bin/bash
 # End-to-end check with real keyboard and mouse input: start the viewer on a
 # private X display, open the example tree through the file dialog, find the
-# two Adas with the search box and select each of them.
+# two Adas with the search box and select each of them, then mark one as
+# uncertain, choose between the two, and come back to the choice.
 #
 # Every wait has a deadline, and the viewer and the display are closed on exit
 # whatever happens.
@@ -206,6 +207,89 @@ for _ in $(seq 50); do
 done
 start_viewer 'Ada Moss (b. 1850) - family.ged - Kinship Atlas'
 echo "ok - reopened on Ada Moss (b. 1850) after being killed"
+
+# Line-ups are saved with the viewer's own data, one file per tree.
+lineup_has() {
+  grep -qx "$1" "$work"/data/kinship-atlas/lineups/family.ged-*.ini
+}
+
+expect_saved() {
+  wait_for "the saved line-up to have the line \"$1\"" lineup_has "$1"
+  echo "ok - saved $1"
+}
+
+# Mark the elder Ada as uncertain with Alt+M. She becomes a placeholder and
+# the two Adas are lined up side by side.
+xdotool key alt+m
+expect_title "Ada Moss (b. 1850 · uncertain) - family.ged - Kinship Atlas"
+expect_saved 'candidate-ids=I1;I5;'
+expect_saved 'chosen=0'
+
+# The younger Ada is the elder's grandchild, so she cannot be the elder: her
+# card is there to say so, with no "Choose" on it. Alt+C presses the only
+# "Choose" there is, the elder's own (with two it would only move between
+# them), so she is confirmed and is no longer a placeholder.
+sleep 0.5
+xdotool key alt+c
+expect_title "Ada Moss (b. 1850) - family.ged - Kinship Atlas"
+expect_saved 'chosen=1'
+
+# The younger Ada's card has folded into the line under the elder's, "Ruled
+# out: Ada Moss b. 1904 (I5)". A click on the line puts the card back.
+#
+# "Relatives" on that card pops her relatives up over it. While they are up,
+# a click anywhere else only puts them away, so a click on the younger Ada in
+# the people list does not open her: without the card back in place there
+# would be nothing under the first click and the second would open her. The
+# elder is still the one on show and the one chosen.
+sleep 0.5
+xdotool mousemove --window "$main" 400 367 click 1
+sleep 0.7
+xdotool mousemove --window "$main" 551 350 click 1
+sleep 1
+xdotool mousemove --window "$main" 120 151 click 1
+sleep 1
+title_is "Ada Moss (b. 1850) - family.ged - Kinship Atlas" ||
+  fail "the younger Ada's card did not reopen with her relatives, or doing so changed who is shown"
+lineup_has 'chosen=1' || fail "looking at the younger Ada's relatives changed the choice"
+echo "ok - the younger Ada's card reopened and showed her relatives without changing the choice"
+quit_viewer
+
+# The choice is still there after quitting. "Undo Choice" (Alt+U) is only
+# there to press when the line-up came back with a choice made; it makes her
+# the placeholder again and puts the keyboard on her card's "Choose".
+start_viewer 'Ada Moss (b. 1850) - family.ged - Kinship Atlas'
+xdotool key alt+u
+expect_title "Ada Moss (b. 1850 · uncertain) - family.ged - Kinship Atlas"
+expect_saved 'chosen=0'
+sleep 0.5
+xdotool key space
+expect_title "Ada Moss (b. 1850) - family.ged - Kinship Atlas"
+expect_saved 'chosen=1'
+
+# A choice survives the viewer being killed as well.
+pkill -KILL -P "$app_pid"
+wait "$app_pid" 2>/dev/null
+app_pid=
+for _ in $(seq 50); do
+  window_titled "Ada Moss (b. 1850) - family.ged - Kinship Atlas" >/dev/null || break
+  sleep 0.1
+done
+start_viewer 'Ada Moss (b. 1850) - family.ged - Kinship Atlas'
+xdotool key alt+u
+expect_title "Ada Moss (b. 1850 · uncertain) - family.ged - Kinship Atlas"
+
+# Discarding the line-up with Alt+D puts everything back as the file has it.
+sleep 0.5
+xdotool key alt+d
+expect_title "Ada Moss (b. 1850) - family.ged - Kinship Atlas"
+wait_for "the saved line-up to be removed" eval '! lineup_has ".*"'
+echo "ok - line-up discarded"
+
+kill -0 "$app_pid" 2>/dev/null || fail "the viewer exited unexpectedly"
+if tail -n "+$((dialog_log_lines + 1))" "$work/app.log" | grep -E "CRITICAL|WARNING" >/dev/null; then
+  fail "the viewer logged warnings"
+fi
 quit_viewer
 
 echo "PASS"

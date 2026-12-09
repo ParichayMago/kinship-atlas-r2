@@ -31,4 +31,10 @@ const char *ka_group_title (KaGroup group);
  * relationship, sorted by group. Free with g_ptr_array_unref. */
 GPtrArray *ka_relatives (KaPerson *focus);
 
+/* How `person` is related by descent to the place the file gives `place`,
+ * whoever stands there: "Grandchild" for a descendant of that place, "Mother"
+ * for an ancestor, NULL for anyone else. Such a record cannot be the person
+ * in that place: nobody is their own grandparent. Free with g_free. */
+char *ka_place_lineage (KaPerson *place, KaPerson *person);
+
 #endif

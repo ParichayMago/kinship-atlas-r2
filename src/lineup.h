@@ -1,0 +1,86 @@
+#ifndef KA_LINEUP_H
+#define KA_LINEUP_H
+
+#include "model.h"
+
+/* A person marked as uncertain, the records that might be that person, and
+ * which of them was chosen. While nothing is chosen the person stays in the
+ * tree as a placeholder; the chosen record then takes over the placeholder's
+ * place, and the other candidates stay in the line-up as ruled out.
+ *
+ * Line-ups are the user's own notes about a tree. They are never written into
+ * the GEDCOM file: each tree has a small file of them in the user's data
+ * directory, rewritten after every change. */
+
+/* A record as it was when it was put in a line-up. The name and birth date
+ * are kept to recognise the same record if the file is renumbered. */
+typedef struct {
+  char *id;
+  char *name;        /* NULL when no name was recorded */
+  char *birth;       /* birth date as written in the file, or NULL */
+  KaPerson *person;  /* the record in the open tree, or NULL when it is gone */
+} KaLineupRecord;
+
+typedef struct {
+  KaLineupRecord *place;   /* the person marked as uncertain */
+  GPtrArray *candidates;   /* KaLineupRecord*, in the order they were lined up */
+  int chosen;              /* index into candidates, or -1 while undecided */
+} KaLineup;
+
+typedef struct _KaLineups KaLineups;
+
+/* Where the line-ups of the tree at `tree_path` are stored. Free with g_free. */
+char *ka_lineups_file (const char *tree_path);
+
+/* Reads the line-ups saved for `tree` and applies them to it: placeholders
+ * are marked and chosen records take their places. A saved choice that has an
+ * obstacle now is undecided again. The tree must outlive the result. */
+KaLineups *ka_lineups_open (KaTree *tree, const char *tree_path);
+void ka_lineups_free (KaLineups *lineups);
+
+/* Saved line-ups about a person who can no longer be recognised in the tree.
+ * They are left out of the tree but kept in the file. */
+guint ka_lineups_get_unmatched (KaLineups *lineups);
+
+/* The line-up about `person`'s own place in the tree, or NULL. */
+KaLineup *ka_lineups_for_place (KaLineups *lineups, KaPerson *person);
+/* Every line-up `person` appears in, their own first (KaLineup*). Free with
+ * g_ptr_array_unref. */
+GPtrArray *ka_lineups_involving (KaLineups *lineups, KaPerson *person);
+
+gboolean ka_lineup_has_candidate (const KaLineup *lineup, const KaPerson *person);
+/* Why the candidate at `index` cannot be the uncertain person: how the tree
+ * already has it related to that person by descent ("Grandchild", "Mother").
+ * NULL when nothing stands in the way. Free with g_free. */
+char *ka_lineup_get_obstacle (const KaLineup *lineup, guint index);
+/* The chosen record, or NULL while undecided or when it is no longer in the
+ * tree. */
+KaPerson *ka_lineup_get_chosen (const KaLineup *lineup);
+/* Who stands in the uncertain place now: the chosen record, or else the
+ * placeholder itself. */
+KaPerson *ka_lineup_get_occupant (const KaLineup *lineup);
+
+/* The relatives of the candidate at `index` in its own right, as
+ * ka_relatives gives them: without the ones it gained by being chosen in this
+ * line-up, and with the ones it lost by being ruled out of its own place.
+ * Nothing is changed. NULL for a record that is no longer in the tree. Free
+ * with g_ptr_array_unref. */
+GPtrArray *ka_lineups_relatives (KaLineups *lineups, KaLineup *lineup, guint index);
+
+/* Each of these changes the tree to match and saves. They return FALSE, with
+ * `error` set, when the change was made but could not be saved. */
+
+/* Marks `person` as uncertain and lines up the obvious candidates: the record
+ * itself and the others with the same name. */
+gboolean ka_lineups_mark (KaLineups *lineups, KaPerson *person, GError **error);
+gboolean ka_lineups_add_candidate (KaLineups *lineups, KaLineup *lineup, KaPerson *person,
+                                   GError **error);
+gboolean ka_lineups_remove_candidate (KaLineups *lineups, KaLineup *lineup, guint index,
+                                      GError **error);
+/* `index` is the candidate to choose, or -1 to go back to undecided. A
+ * candidate with an obstacle is not chosen: nothing changes. */
+gboolean ka_lineups_choose (KaLineups *lineups, KaLineup *lineup, int index, GError **error);
+/* Removes the uncertain mark and the line-up: the tree is as the file has it. */
+gboolean ka_lineups_discard (KaLineups *lineups, KaLineup *lineup, GError **error);
+
+#endif

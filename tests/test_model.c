@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "kinship.h"
+#include "lineup.h"
 #include "model.h"
 #include "session.h"
 
@@ -626,6 +627,660 @@ test_session_is_saved_and_loaded (void)
   g_free (file);
 }
 
+/* ---- line-ups ---------------------------------------------------------- */
+
+/* Tom and an uncertain Mary have a child, Jo. Another Mary, with a father of
+ * her own, is in the file but not in that family. */
+#define MARYS \
+  "0 HEAD\n" \
+  PERSON ("I1", "Tom /Hale/", "1900") \
+  PERSON ("I2", "Mary /Pike/", "1902") \
+  PERSON ("I3", "Jo /Hale/", "1925") \
+  "0 @I4@ INDI\n1 NAME Mary /Pike/\n1 BIRT\n2 DATE 1899\n1 FAMC @F2@\n" \
+  "0 @I5@ INDI\n1 NAME Abel /Pike/\n1 SEX M\n" \
+  "0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I3@\n" \
+  "0 @F2@ FAM\n1 HUSB @I5@\n1 CHIL @I4@\n" \
+  "0 TRLR\n"
+
+/* A tree in a file of its own, so that it has line-ups of its own. */
+static char *
+write_tree (const char *text)
+{
+  char *path = NULL;
+  int fd = g_file_open_tmp ("kinship-atlas-XXXXXX.ged", &path, NULL);
+  g_assert_cmpint (fd, >=, 0);
+  g_close (fd, NULL);
+  g_assert_true (g_file_set_contents (path, text, -1, NULL));
+  return path;
+}
+
+static void
+forget_lineups (const char *path)
+{
+  char *file = ka_lineups_file (path);
+  g_remove (file);
+  g_free (file);
+}
+
+/* "I2?" while undecided, "I2=I4" once I4 was chosen for I2's place; then the
+ * candidates, with "-" for one that is no longer in the tree. */
+static char *
+lineups_text (KaLineups *lineups, KaTree *tree)
+{
+  GString *text = g_string_new (NULL);
+  for (guint i = 0; i < tree->people->len; i++)
+    {
+      KaLineup *lineup = ka_lineups_for_place (lineups, g_ptr_array_index (tree->people, i));
+      if (lineup == NULL)
+        continue;
+      KaPerson *chosen = ka_lineup_get_chosen (lineup);
+      g_string_append_printf (text, "%s%s%s%s [", text->len > 0 ? "; " : "",
+                              lineup->place->person->id, chosen != NULL ? "=" : "?",
+                              chosen != NULL ? chosen->id : "");
+      for (guint j = 0; j < lineup->candidates->len; j++)
+        {
+          KaLineupRecord *record = g_ptr_array_index (lineup->candidates, j);
+          g_string_append_printf (text, "%s%s", j > 0 ? " " : "",
+                                  record->person != NULL ? record->person->id : "-");
+        }
+      g_string_append_c (text, ']');
+    }
+  return g_string_free (text, FALSE);
+}
+
+static void
+assert_lineups (KaLineups *lineups, KaTree *tree, const char *expected)
+{
+  char *actual = lineups_text (lineups, tree);
+  g_assert_cmpstr (actual, ==, expected);
+  g_free (actual);
+}
+
+static void
+ok (gboolean saved, GError *error)
+{
+  g_assert_no_error (error);
+  g_assert_true (saved);
+}
+
+static void
+test_chosen_record_takes_the_place (void)
+{
+  char *path = write_tree (MARYS);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+
+  assert_lineups (lineups, tree, "");
+  assert_relatives (tree, "I3", "I1=Father I2=Mother");
+
+  /* Marking Mary lines her up with her namesake and makes her a placeholder,
+   * still in her place. */
+  ok (ka_lineups_mark (lineups, person (tree, "I2"), &error), error);
+  assert_lineups (lineups, tree, "I2? [I2 I4]");
+  g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_UNCERTAIN);
+  g_assert_cmpint (person (tree, "I4")->standing, ==, KA_STANDING_SETTLED);
+  assert_relatives (tree, "I3", "I1=Father I2=Mother");
+  char *caption = ka_person_caption (person (tree, "I2"));
+  g_assert_cmpstr (caption, ==, "b. 1902 \u00b7 uncertain");
+  g_free (caption);
+
+  /* The other Mary is chosen: she is Jo's mother and Tom's wife now, keeps
+   * her own father, and the first Mary is out of the tree. */
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I2"));
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  assert_lineups (lineups, tree, "I2=I4 [I2 I4]");
+  g_assert_true (ka_lineup_get_occupant (lineup) == person (tree, "I4"));
+  g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_RULED_OUT);
+  g_assert_cmpint (person (tree, "I4")->standing, ==, KA_STANDING_SETTLED);
+  assert_relatives (tree, "I3", "I4=Mother I1=Father I5=Grandfather");
+  assert_relatives (tree, "I4", "I5=Father I1=Husband I3=Child");
+  assert_relatives (tree, "I1", "I4=Wife I3=Child I5=Father-in-law");
+  assert_relatives (tree, "I2", "");
+  caption = ka_person_caption (person (tree, "I2"));
+  g_assert_cmpstr (caption, ==, "b. 1902 \u00b7 ruled out");
+  g_free (caption);
+
+  /* Both are found from either record. */
+  GPtrArray *involving = ka_lineups_involving (lineups, person (tree, "I4"));
+  g_assert_cmpuint (involving->len, ==, 1);
+  g_assert_true (g_ptr_array_index (involving, 0) == lineup);
+  g_ptr_array_unref (involving);
+  involving = ka_lineups_involving (lineups, person (tree, "I1"));
+  g_assert_cmpuint (involving->len, ==, 0);
+  g_ptr_array_unref (involving);
+
+  /* Choosing the record that was there all along rules the other out
+   * without moving anybody. */
+  ok (ka_lineups_choose (lineups, lineup, 0, &error), error);
+  assert_lineups (lineups, tree, "I2=I2 [I2 I4]");
+  g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_SETTLED);
+  assert_relatives (tree, "I3", "I1=Father I2=Mother");
+  assert_relatives (tree, "I4", "I5=Father");
+
+  /* Undecided again, then the mark removed: the tree is as the file has it. */
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  ok (ka_lineups_choose (lineups, lineup, -1, &error), error);
+  assert_lineups (lineups, tree, "I2? [I2 I4]");
+  assert_relatives (tree, "I3", "I1=Father I2=Mother");
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  ok (ka_lineups_discard (lineups, lineup, &error), error);
+  assert_lineups (lineups, tree, "");
+  g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_SETTLED);
+  assert_relatives (tree, "I3", "I1=Father I2=Mother");
+  assert_relatives (tree, "I4", "I5=Father");
+
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+  forget_lineups (path);
+  g_remove (path);
+  g_free (path);
+}
+
+static void
+test_lineup_candidates (void)
+{
+  char *path = write_tree (MARYS);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+
+  /* Someone with no namesake is lined up alone, and others are added. */
+  ok (ka_lineups_mark (lineups, person (tree, "I1"), &error), error);
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  assert_lineups (lineups, tree, "I1? [I1]");
+  ok (ka_lineups_add_candidate (lineups, lineup, person (tree, "I5"), &error), error);
+  ok (ka_lineups_add_candidate (lineups, lineup, person (tree, "I3"), &error), error);
+  ok (ka_lineups_add_candidate (lineups, lineup, person (tree, "I5"), &error), error);
+  assert_lineups (lineups, tree, "I1? [I1 I5 I3]");
+  g_assert_true (ka_lineup_has_candidate (lineup, person (tree, "I3")));
+  g_assert_false (ka_lineup_has_candidate (lineup, person (tree, "I4")));
+
+  /* Marking twice changes nothing. */
+  ok (ka_lineups_mark (lineups, person (tree, "I1"), &error), error);
+  assert_lineups (lineups, tree, "I1? [I1 I5 I3]");
+
+  /* Taking a record out keeps the choice on the record that was chosen. */
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  assert_lineups (lineups, tree, "I1=I5 [I1 I5 I3]");
+  ok (ka_lineups_remove_candidate (lineups, lineup, 0, &error), error);
+  assert_lineups (lineups, tree, "I1=I5 [I5 I3]");
+  assert_relatives (tree, "I5", "I2=Wife I4=Child I3=Child");
+  assert_relatives (tree, "I1", "");
+
+  /* Taking the chosen record out leaves the person undecided. */
+  ok (ka_lineups_remove_candidate (lineups, lineup, 0, &error), error);
+  assert_lineups (lineups, tree, "I1? [I3]");
+  g_assert_cmpint (person (tree, "I1")->standing, ==, KA_STANDING_UNCERTAIN);
+  assert_relatives (tree, "I3", "I1=Father I2=Mother");
+
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+  forget_lineups (path);
+  g_remove (path);
+  g_free (path);
+}
+
+static void
+assert_obstacle (KaLineup *lineup, guint index, const char *expected)
+{
+  char *actual = ka_lineup_get_obstacle (lineup, index);
+  g_assert_cmpstr (actual, ==, expected);
+  g_free (actual);
+}
+
+static void
+test_ancestors_and_descendants_cannot_be_chosen (void)
+{
+  forget_lineups (FIXTURE);
+  KaTree *tree = ka_tree_load_file (FIXTURE, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, FIXTURE);
+  GError *error = NULL;
+
+  /* The younger Ada is the elder's grandchild. She is lined up, as a
+   * namesake, but cannot be her own grandmother: choosing her does nothing. */
+  ok (ka_lineups_mark (lineups, person (tree, "I1"), &error), error);
+  KaLineup *elder = ka_lineups_for_place (lineups, person (tree, "I1"));
+  assert_lineups (lineups, tree, "I1? [I1 I5]");
+  assert_obstacle (elder, 0, NULL);
+  assert_obstacle (elder, 1, "Grandchild");
+  ok (ka_lineups_choose (lineups, elder, 1, &error), error);
+  assert_lineups (lineups, tree, "I1? [I1 I5]");
+  g_assert_cmpint (person (tree, "I1")->standing, ==, KA_STANDING_UNCERTAIN);
+  assert_relatives (tree, "I3", "I2=Father I1=Mother I4=Wife I5=Child");
+
+  /* Her son cannot be her either, nor can she be someone she descends from;
+   * her husband and her son's wife are no relation by descent. */
+  ok (ka_lineups_add_candidate (lineups, elder, person (tree, "I3"), &error), error);
+  ok (ka_lineups_add_candidate (lineups, elder, person (tree, "I2"), &error), error);
+  ok (ka_lineups_add_candidate (lineups, elder, person (tree, "I4"), &error), error);
+  assert_obstacle (elder, 2, "Son");
+  assert_obstacle (elder, 3, NULL);
+  assert_obstacle (elder, 4, NULL);
+  ok (ka_lineups_mark (lineups, person (tree, "I5"), &error), error);
+  KaLineup *younger = ka_lineups_for_place (lineups, person (tree, "I5"));
+  assert_lineups (lineups, tree, "I1? [I1 I5 I3 I2 I4]; I5? [I5 I1]");
+  assert_obstacle (younger, 1, "Grandmother");
+  ok (ka_lineups_add_candidate (lineups, younger, person (tree, "I4"), &error), error);
+  assert_obstacle (younger, 2, "Mother");
+
+  /* The record already in the place can always be confirmed, and the one
+   * that cannot be her is still in the line-up afterwards. */
+  ok (ka_lineups_choose (lineups, elder, 0, &error), error);
+  assert_lineups (lineups, tree, "I1=I1 [I1 I5 I3 I2 I4]; I5? [I5 I1 I4]");
+  assert_obstacle (elder, 1, "Grandchild");
+
+  ok (ka_lineups_discard (lineups, elder, &error), error);
+  ok (ka_lineups_discard (lineups, younger, &error), error);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+}
+
+static void
+test_choices_are_checked_against_each_other (void)
+{
+  char *path = write_tree (MARYS);
+  char *file = ka_lineups_file (path);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+
+  /* Jo could be the father of the second Mary, and the second Mary could be
+   * Jo's mother, but not both. Whichever is chosen first stands. */
+  ok (ka_lineups_mark (lineups, person (tree, "I5"), &error), error);
+  ok (ka_lineups_mark (lineups, person (tree, "I2"), &error), error);
+  KaLineup *abel = ka_lineups_for_place (lineups, person (tree, "I5"));
+  KaLineup *mary = ka_lineups_for_place (lineups, person (tree, "I2"));
+  ok (ka_lineups_add_candidate (lineups, abel, person (tree, "I3"), &error), error);
+  assert_lineups (lineups, tree, "I2? [I2 I4]; I5? [I5 I3]");
+  assert_obstacle (abel, 1, NULL);
+  assert_obstacle (mary, 1, NULL);
+
+  ok (ka_lineups_choose (lineups, abel, 1, &error), error);
+  assert_obstacle (mary, 1, "Grandchild");
+  ok (ka_lineups_choose (lineups, mary, 1, &error), error);
+  assert_lineups (lineups, tree, "I2? [I2 I4]; I5=I3 [I5 I3]");
+
+  ok (ka_lineups_choose (lineups, abel, -1, &error), error);
+  ok (ka_lineups_choose (lineups, mary, 1, &error), error);
+  assert_obstacle (abel, 1, "Grandchild");
+  ok (ka_lineups_choose (lineups, abel, 1, &error), error);
+  assert_lineups (lineups, tree, "I2=I4 [I2 I4]; I5? [I5 I3]");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* A file that has both choices anyway, or the younger Ada in the elder's
+   * place, is read with the impossible one undecided, and put right. */
+  const char *both =
+    "[lineup-1]\nperson-id=I5\nperson-name=Abel Pike\n"
+    "candidate-ids=I5;I3;\ncandidate-names=Abel Pike;Jo Hale;\ncandidate-born=;1925;\n"
+    "chosen=2\n"
+    "[lineup-2]\nperson-id=I2\nperson-name=Mary Pike\nperson-born=1902\n"
+    "candidate-ids=I2;I4;\ncandidate-names=Mary Pike;Mary Pike;\ncandidate-born=1902;1899;\n"
+    "chosen=2\n";
+  g_assert_true (g_file_set_contents (file, both, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  assert_lineups (lineups, tree, "I2? [I2 I4]; I5=I3 [I5 I3]");
+  g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_UNCERTAIN);
+  assert_relatives (tree, "I4", "I3=Father I1=Grandfather I2=Grandmother");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  char *saved = NULL;
+  g_assert_true (g_file_get_contents (file, &saved, NULL, NULL));
+  g_assert_nonnull (strstr (saved, "[lineup-2]\nperson-id=I2\n"));
+  g_assert_nonnull (strstr (saved, "candidate-born=1902;1899;\nchosen=0\n"));
+  g_free (saved);
+
+  forget_lineups (path);
+  g_remove (path);
+  g_free (file);
+  g_free (path);
+}
+
+static void
+assert_lineup_relatives (KaLineups *lineups, KaLineup *lineup, guint index, const char *expected)
+{
+  GPtrArray *relatives = ka_lineups_relatives (lineups, lineup, index);
+  GString *text = g_string_new (NULL);
+
+  g_assert_nonnull (relatives);
+  for (guint i = 0; i < relatives->len; i++)
+    {
+      KaRelative *relative = g_ptr_array_index (relatives, i);
+      g_string_append_printf (text, "%s%s=%s", i > 0 ? " " : "", relative->person->id,
+                              relative->label);
+    }
+  g_assert_cmpstr (text->str, ==, expected);
+  g_string_free (text, TRUE);
+  g_ptr_array_unref (relatives);
+}
+
+static void
+test_relatives_of_a_candidate_whatever_was_chosen (void)
+{
+  char *path = write_tree (MARYS);
+  char *file = ka_lineups_file (path);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+  char *before = NULL, *after = NULL;
+
+  ok (ka_lineups_mark (lineups, person (tree, "I2"), &error), error);
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I2"));
+  assert_lineup_relatives (lineups, lineup, 0, "I1=Husband I3=Child");
+  assert_lineup_relatives (lineups, lineup, 1, "I5=Father");
+
+  /* With the second Mary chosen, each record's own relatives are the same
+   * to look at: the first Mary's are the ones she had, the second's do not
+   * include the ones she gained. */
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  g_assert_true (g_file_get_contents (file, &before, NULL, NULL));
+  assert_relatives (tree, "I2", "");
+  assert_relatives (tree, "I4", "I5=Father I1=Husband I3=Child");
+  assert_lineup_relatives (lineups, lineup, 0, "I1=Husband I3=Child");
+  assert_lineup_relatives (lineups, lineup, 1, "I5=Father");
+
+  /* Looking changed nothing: not the choice, the tree, or the saved file. */
+  assert_lineups (lineups, tree, "I2=I4 [I2 I4]");
+  g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_RULED_OUT);
+  g_assert_cmpint (person (tree, "I4")->standing, ==, KA_STANDING_SETTLED);
+  g_assert_cmpint (person (tree, "I4")->sex, ==, KA_SEX_FEMALE);
+  assert_relatives (tree, "I2", "");
+  assert_relatives (tree, "I4", "I5=Father I1=Husband I3=Child");
+  assert_relatives (tree, "I3", "I4=Mother I1=Father I5=Grandfather");
+  g_assert_true (g_file_get_contents (file, &after, NULL, NULL));
+  g_assert_cmpstr (after, ==, before);
+  g_free (before);
+  g_free (after);
+
+  /* Confirming the first Mary instead moves nobody, so what the tree has
+   * is each record's own. */
+  ok (ka_lineups_choose (lineups, lineup, 0, &error), error);
+  assert_lineup_relatives (lineups, lineup, 0, "I1=Husband I3=Child");
+  assert_lineup_relatives (lineups, lineup, 1, "I5=Father");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* A record that is no longer in the file has no relatives to show. */
+  const char *without_candidate =
+    "0 HEAD\n"
+    PERSON ("I1", "Tom /Hale/", "1900")
+    PERSON ("I2", "Mary /Pike/", "1902")
+    "0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n"
+    "0 TRLR\n";
+  g_assert_true (g_file_set_contents (path, without_candidate, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  lineup = ka_lineups_for_place (lineups, person (tree, "I2"));
+  assert_lineups (lineups, tree, "I2=I2 [I2 -]");
+  g_assert_null (ka_lineups_relatives (lineups, lineup, 1));
+  assert_lineup_relatives (lineups, lineup, 0, "I1=Husband");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  forget_lineups (path);
+  g_remove (path);
+  g_free (file);
+  g_free (path);
+}
+
+static void
+test_role_tells_the_sex_of_whoever_stands_there (void)
+{
+  char *path = write_tree (MARYS);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+
+  /* Nothing in the file says what sex the second Mary is. In the place of a
+   * WIFE she is a mother; back in her own place she is not. */
+  g_assert_cmpint (person (tree, "I4")->sex, ==, KA_SEX_UNKNOWN);
+  ok (ka_lineups_mark (lineups, person (tree, "I2"), &error), error);
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I2"));
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  g_assert_cmpint (person (tree, "I4")->sex, ==, KA_SEX_FEMALE);
+  ok (ka_lineups_choose (lineups, lineup, -1, &error), error);
+  g_assert_cmpint (person (tree, "I4")->sex, ==, KA_SEX_UNKNOWN);
+
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+  forget_lineups (path);
+  g_remove (path);
+  g_free (path);
+}
+
+static void
+test_lineups_are_saved_with_the_tree (void)
+{
+  char *path = write_tree (MARYS);
+  char *file = ka_lineups_file (path);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+
+  g_assert_true (g_str_has_prefix (file, g_get_tmp_dir ()));
+  g_assert_false (g_file_test (file, G_FILE_TEST_EXISTS));
+
+  ok (ka_lineups_mark (lineups, person (tree, "I2"), &error), error);
+  ok (ka_lineups_choose (lineups, ka_lineups_for_place (lineups, person (tree, "I2")), 1,
+                         &error), error);
+  ok (ka_lineups_mark (lineups, person (tree, "I5"), &error), error);
+  g_assert_true (g_file_test (file, G_FILE_TEST_EXISTS));
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* Opened again, the choice is in force before anything else happens. */
+  tree = ka_tree_load_file (path, NULL);
+  assert_relatives (tree, "I3", "I1=Father I2=Mother");
+  lineups = ka_lineups_open (tree, path);
+  assert_lineups (lineups, tree, "I2=I4 [I2 I4]; I5? [I5]");
+  g_assert_cmpuint (ka_lineups_get_unmatched (lineups), ==, 0);
+  assert_relatives (tree, "I3", "I4=Mother I1=Father I5=Grandfather");
+  g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_RULED_OUT);
+  g_assert_cmpint (person (tree, "I5")->standing, ==, KA_STANDING_UNCERTAIN);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* Another tree has none of them, even one with the same file name. */
+  char *folder = g_dir_make_tmp ("kinship-atlas-other-XXXXXX", NULL);
+  char *base = g_path_get_basename (path);
+  char *other = g_build_filename (folder, base, NULL);
+  g_assert_true (g_file_set_contents (other, MARYS, -1, NULL));
+  tree = ka_tree_load_file (other, NULL);
+  lineups = ka_lineups_open (tree, other);
+  assert_lineups (lineups, tree, "");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+  g_remove (other);
+  g_rmdir (folder);
+  g_free (other);
+  g_free (base);
+  g_free (folder);
+
+  /* The file goes when the last line-up does. */
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  ok (ka_lineups_discard (lineups, ka_lineups_for_place (lineups, person (tree, "I2")),
+                          &error), error);
+  g_assert_true (g_file_test (file, G_FILE_TEST_EXISTS));
+  ok (ka_lineups_discard (lineups, ka_lineups_for_place (lineups, person (tree, "I5")),
+                          &error), error);
+  g_assert_false (g_file_test (file, G_FILE_TEST_EXISTS));
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* A damaged file is the same as none. */
+  g_assert_true (g_file_set_contents (file, "not a key file\n\xff\xfe", -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  assert_lineups (lineups, tree, "");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  g_remove (file);
+  g_remove (path);
+  g_free (file);
+  g_free (path);
+}
+
+static void
+test_lineups_survive_a_changed_file (void)
+{
+  char *path = write_tree (MARYS);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+
+  ok (ka_lineups_mark (lineups, person (tree, "I2"), &error), error);
+  ok (ka_lineups_choose (lineups, ka_lineups_for_place (lineups, person (tree, "I2")), 1,
+                         &error), error);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* The file is renumbered, the two Marys swapping IDs: each is still
+   * recognised by her name and birth date. */
+  const char *renumbered =
+    "0 HEAD\n"
+    PERSON ("P1", "Tom /Hale/", "1900")
+    PERSON ("I4", "Mary /Pike/", "1902")
+    PERSON ("P3", "Jo /Hale/", "1925")
+    "0 @I2@ INDI\n1 NAME Mary /Pike/\n1 BIRT\n2 DATE 1899\n1 FAMC @F2@\n"
+    "0 @P5@ INDI\n1 NAME Abel /Pike/\n1 SEX M\n"
+    "0 @F1@ FAM\n1 HUSB @P1@\n1 WIFE @I4@\n1 CHIL @P3@\n"
+    "0 @F2@ FAM\n1 HUSB @P5@\n1 CHIL @I2@\n"
+    "0 TRLR\n";
+  g_assert_true (g_file_set_contents (path, renumbered, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  assert_lineups (lineups, tree, "I4=I2 [I4 I2]");
+  assert_relatives (tree, "P3", "I2=Mother P1=Father P5=Grandfather");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* The chosen Mary is deleted from the file. The line-up remembers her, but
+   * nobody stands in the uncertain place except the placeholder. */
+  const char *without_candidate =
+    "0 HEAD\n"
+    PERSON ("I1", "Tom /Hale/", "1900")
+    PERSON ("I2", "Mary /Pike/", "1902")
+    PERSON ("I3", "Jo /Hale/", "1925")
+    "0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I3@\n"
+    "0 TRLR\n";
+  g_assert_true (g_file_set_contents (path, without_candidate, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  assert_lineups (lineups, tree, "I2? [I2 -]");
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I2"));
+  KaLineupRecord *gone = g_ptr_array_index (lineup->candidates, 1);
+  g_assert_cmpstr (gone->name, ==, "Mary Pike");
+  g_assert_cmpstr (gone->birth, ==, "1899");
+  g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_UNCERTAIN);
+  assert_relatives (tree, "I3", "I1=Father I2=Mother");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* The uncertain Mary herself is deleted. The line-up cannot be shown, but
+   * it is not thrown away: it is still there when she is back. */
+  const char *without_place =
+    "0 HEAD\n"
+    PERSON ("I1", "Tom /Hale/", "1900")
+    PERSON ("I3", "Jo /Hale/", "1925")
+    "0 @I4@ INDI\n1 NAME Mary /Pike/\n1 BIRT\n2 DATE 1899\n"
+    "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I3@\n"
+    "0 TRLR\n";
+  g_assert_true (g_file_set_contents (path, without_place, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  assert_lineups (lineups, tree, "");
+  g_assert_cmpuint (ka_lineups_get_unmatched (lineups), ==, 1);
+  g_assert_cmpint (person (tree, "I4")->standing, ==, KA_STANDING_SETTLED);
+  /* Another change is saved without losing it. */
+  ok (ka_lineups_mark (lineups, person (tree, "I1"), &error), error);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  g_assert_true (g_file_set_contents (path, MARYS, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  assert_lineups (lineups, tree, "I1? [I1]; I2=I4 [I2 I4]");
+  g_assert_cmpuint (ka_lineups_get_unmatched (lineups), ==, 0);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  forget_lineups (path);
+  g_remove (path);
+  g_free (path);
+}
+
+static void
+test_lineup_of_awkward_records (void)
+{
+  /* No name, no dates, and a name with the character that separates the
+   * entries of a saved list. */
+  const char *awkward =
+    "0 HEAD\n"
+    "0 @I1@ INDI\n1 SEX F\n"
+    "0 @I2@ INDI\n1 NAME Ada; the elder /Moss/\n1 BIRT\n2 DATE ABT 1850\n"
+    "0 @I3@ INDI\n1 NAME Kit /Moss/\n"
+    "0 TRLR\n";
+  char *path = write_tree (awkward);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+
+  ok (ka_lineups_mark (lineups, person (tree, "I1"), &error), error);
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  ok (ka_lineups_add_candidate (lineups, lineup, person (tree, "I2"), &error), error);
+  ok (ka_lineups_add_candidate (lineups, lineup, person (tree, "I3"), &error), error);
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  char *caption = ka_person_caption (person (tree, "I1"));
+  g_assert_cmpstr (caption, ==, "ruled out");
+  g_free (caption);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  assert_lineups (lineups, tree, "I1=I2 [I1 I2 I3]");
+  lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  g_assert_null (lineup->place->name);
+  g_assert_null (lineup->place->birth);
+  KaLineupRecord *elder = g_ptr_array_index (lineup->candidates, 1);
+  g_assert_cmpstr (elder->name, ==, "Ada; the elder Moss");
+  g_assert_cmpstr (elder->birth, ==, "ABT 1850");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  forget_lineups (path);
+  g_remove (path);
+  g_free (path);
+}
+
+static void
+test_many_namesakes_are_not_lined_up_unasked (void)
+{
+  GString *text = g_string_new ("0 HEAD\n");
+  for (int i = 1; i <= 9; i++)
+    g_string_append_printf (text, "0 @I%d@ INDI\n1 NAME John /Smith/\n1 BIRT\n2 DATE %d\n",
+                            i, 1800 + i);
+  char *path = write_tree (text->str);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  GError *error = NULL;
+
+  ok (ka_lineups_mark (lineups, person (tree, "I4"), &error), error);
+  assert_lineups (lineups, tree, "I4? [I4]");
+
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+  forget_lineups (path);
+  g_remove (path);
+  g_free (path);
+  g_string_free (text, TRUE);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -633,6 +1288,9 @@ main (int argc, char **argv)
   char *state = g_dir_make_tmp ("kinship-atlas-test-XXXXXX", NULL);
   g_assert_nonnull (state);
   g_setenv ("XDG_STATE_HOME", state, TRUE);
+  /* And their line-ups: those are kept with the user's data. */
+  char *data = g_build_filename (state, "data", NULL);
+  g_setenv ("XDG_DATA_HOME", data, TRUE);
 
   g_test_init (&argc, &argv, NULL);
 
@@ -657,10 +1315,32 @@ main (int argc, char **argv)
   g_test_add_func ("/session/finds-the-same-person", test_session_finds_the_same_person);
   g_test_add_func ("/session/save-and-load", test_session_is_saved_and_loaded);
 
+  g_test_add_func ("/lineup/chosen-record-takes-the-place", test_chosen_record_takes_the_place);
+  g_test_add_func ("/lineup/candidates", test_lineup_candidates);
+  g_test_add_func ("/lineup/ancestors-and-descendants",
+                   test_ancestors_and_descendants_cannot_be_chosen);
+  g_test_add_func ("/lineup/choices-checked-against-each-other",
+                   test_choices_are_checked_against_each_other);
+  g_test_add_func ("/lineup/relatives-of-a-candidate",
+                   test_relatives_of_a_candidate_whatever_was_chosen);
+  g_test_add_func ("/lineup/role-tells-sex", test_role_tells_the_sex_of_whoever_stands_there);
+  g_test_add_func ("/lineup/saved-with-the-tree", test_lineups_are_saved_with_the_tree);
+  g_test_add_func ("/lineup/changed-file", test_lineups_survive_a_changed_file);
+  g_test_add_func ("/lineup/awkward-records", test_lineup_of_awkward_records);
+  g_test_add_func ("/lineup/many-namesakes", test_many_namesakes_are_not_lined_up_unasked);
+
   int status = g_test_run ();
   char *folder = g_build_filename (state, "kinship-atlas", NULL);
+  char *data_folder = g_build_filename (data, "kinship-atlas", NULL);
+  char *lineups_folder = g_build_filename (data_folder, "lineups", NULL);
+  g_rmdir (lineups_folder);
+  g_rmdir (data_folder);
+  g_rmdir (data);
   g_rmdir (folder);
   g_rmdir (state);
+  g_free (lineups_folder);
+  g_free (data_folder);
+  g_free (data);
   g_free (folder);
   g_free (state);
   return status;
