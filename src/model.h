@@ -83,6 +83,11 @@ KaPerson *ka_tree_find (KaTree *tree, const char *id);
 KaPerson *ka_tree_recognise (KaTree *tree, const char *id, const char *name,
                              const char *birth_date);
 
+/* Where the user's notes of one `kind` about the tree at `tree_path` are
+ * kept: a small file for that tree, in a folder named after the kind, in the
+ * user's data directory. Free with g_free. */
+char *ka_tree_notes_file (const char *tree_path, const char *kind);
+
 /* Lets records stand in other records' places. `occupants` maps a KaPerson*
  * to the KaPerson* that takes over its place: its parents, partners and
  * children. A record whose place is taken keeps none of those. Everyone not
@@ -103,6 +108,13 @@ char *ka_person_lifespan (const KaPerson *person);
 char *ka_person_caption (const KaPerson *person);
 
 int ka_date_year (const char *date);
+/* "1850", "c. 1850", "before 1850"; NULL when the date has no year. */
+char *ka_date_short (const char *date);
+/* The years a date as written allows. "1850" and "ABT 1850" give 1850 and
+ * 1850; "BEF 1850" gives no earliest year and 1850; "AFT 1850" gives 1850
+ * and no latest; "BET 1850 AND 1855" gives 1850 and 1855. A year that is not
+ * given is 0, as both are when the date has no year. */
+void ka_date_year_bounds (const char *date, int *earliest, int *latest);
 /* "ABT 12 JAN 1850" -> "about 12 Jan 1850". */
 char *ka_date_long (const char *date);
 

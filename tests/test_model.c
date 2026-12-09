@@ -7,6 +7,7 @@
 #include "lineup.h"
 #include "model.h"
 #include "session.h"
+#include "source.h"
 
 #define FIXTURE FIXTURE_DIR "/family.ged"
 
@@ -764,7 +765,7 @@ test_chosen_record_takes_the_place (void)
   assert_lineups (lineups, tree, "I2? [I2 I4]");
   assert_relatives (tree, "I3", "I1=Father I2=Mother");
   ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
-  ok (ka_lineups_discard (lineups, lineup, &error), error);
+  ok (ka_lineups_discard (lineups, lineup, NULL, &error), error);
   assert_lineups (lineups, tree, "");
   g_assert_cmpint (person (tree, "I2")->standing, ==, KA_STANDING_SETTLED);
   assert_relatives (tree, "I3", "I1=Father I2=Mother");
@@ -870,8 +871,8 @@ test_ancestors_and_descendants_cannot_be_chosen (void)
   assert_lineups (lineups, tree, "I1=I1 [I1 I5 I3 I2 I4]; I5? [I5 I1 I4]");
   assert_obstacle (elder, 1, "Grandchild");
 
-  ok (ka_lineups_discard (lineups, elder, &error), error);
-  ok (ka_lineups_discard (lineups, younger, &error), error);
+  ok (ka_lineups_discard (lineups, elder, NULL, &error), error);
+  ok (ka_lineups_discard (lineups, younger, NULL, &error), error);
   ka_lineups_free (lineups);
   ka_tree_free (tree);
 }
@@ -1103,10 +1104,10 @@ test_lineups_are_saved_with_the_tree (void)
   tree = ka_tree_load_file (path, NULL);
   lineups = ka_lineups_open (tree, path);
   ok (ka_lineups_discard (lineups, ka_lineups_for_place (lineups, person (tree, "I2")),
-                          &error), error);
+                          NULL, &error), error);
   g_assert_true (g_file_test (file, G_FILE_TEST_EXISTS));
   ok (ka_lineups_discard (lineups, ka_lineups_for_place (lineups, person (tree, "I5")),
-                          &error), error);
+                          NULL, &error), error);
   g_assert_false (g_file_test (file, G_FILE_TEST_EXISTS));
   ka_lineups_free (lineups);
   ka_tree_free (tree);
@@ -1281,6 +1282,749 @@ test_many_namesakes_are_not_lined_up_unasked (void)
   g_string_free (text, TRUE);
 }
 
+/* ---- sources ----------------------------------------------------------- */
+
+/* The two Adas of the example tree, the younger the elder's grandchild. */
+#define ADAS \
+  "0 HEAD\n" \
+  "0 @I1@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE 1850\n1 FAMS @F1@\n" \
+  "0 @I3@ INDI\n1 NAME Robin /Moss/\n1 BIRT\n2 DATE 1876\n1 FAMC @F1@\n1 FAMS @F2@\n" \
+  "0 @I5@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE 1904\n1 FAMC @F2@\n" \
+  "0 @F1@ FAM\n1 WIFE @I1@\n1 CHIL @I3@\n" \
+  "0 @F2@ FAM\n1 HUSB @I3@\n1 CHIL @I5@\n" \
+  "0 TRLR\n"
+
+#define CENSUS_1851 "Census, Lambeth: Ada Moss, daughter, aged 1"
+
+static void
+forget_sources (const char *path)
+{
+  char *file = ka_sources_file (path);
+  g_remove (file);
+  g_free (file);
+}
+
+/* "I1: 1851 Census | 1861 Census; I5: 1911 Census", for the records that
+ * have sources, in file order. */
+static char *
+sources_text (KaSources *sources, KaTree *tree)
+{
+  GString *text = g_string_new (NULL);
+  for (guint i = 0; i < tree->people->len; i++)
+    {
+      KaPerson *who = g_ptr_array_index (tree->people, i);
+      guint n = ka_sources_count (sources, who);
+      if (n == 0)
+        continue;
+      g_string_append_printf (text, "%s%s:", text->len > 0 ? "; " : "", who->id);
+      for (guint j = 0; j < n; j++)
+        {
+          const KaSource *source = ka_sources_get (sources, who, j);
+          g_string_append_printf (text, "%s %d %s", j > 0 ? " |" : "", source->year,
+                                  source->note);
+        }
+    }
+  return g_string_free (text, FALSE);
+}
+
+static void
+assert_sources (KaSources *sources, KaTree *tree, const char *expected)
+{
+  char *actual = sources_text (sources, tree);
+  g_assert_cmpstr (actual, ==, expected);
+  g_free (actual);
+}
+
+static void
+test_source_is_attached_to_one_record (void)
+{
+  char *path = write_tree (ADAS);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaSources *sources = ka_sources_open (tree, path);
+  KaPerson *elder = person (tree, "I1"), *younger = person (tree, "I5");
+  GError *error = NULL;
+
+  assert_sources (sources, tree, "");
+  g_assert_cmpuint (ka_sources_count (sources, elder), ==, 0);
+
+  /* The 1851 census goes to the Ada it was attached to, not to her namesake. */
+  ok (ka_sources_attach (sources, elder, 1851, CENSUS_1851, &error), error);
+  g_assert_cmpuint (ka_sources_count (sources, elder), ==, 1);
+  g_assert_cmpuint (ka_sources_count (sources, younger), ==, 0);
+  g_assert_cmpint (ka_sources_get (sources, elder, 0)->year, ==, 1851);
+  g_assert_cmpstr (ka_sources_get (sources, elder, 0)->note, ==, CENSUS_1851);
+
+  /* Sources are listed earliest first, and within a year as attached. */
+  ok (ka_sources_attach (sources, elder, 1871, "Census: wife of Ellis Reed", &error), error);
+  ok (ka_sources_attach (sources, elder, 1850, "Baptism, St Mary", &error), error);
+  ok (ka_sources_attach (sources, elder, 1851, "Letter from her aunt", &error), error);
+  ok (ka_sources_attach (sources, younger, 1911, "Census: Ada, 7", &error), error);
+  assert_sources (sources, tree,
+                  "I1: 1850 Baptism, St Mary | 1851 " CENSUS_1851 " | 1851 Letter from her aunt"
+                  " | 1871 Census: wife of Ellis Reed; I5: 1911 Census: Ada, 7");
+
+  /* The same source is not attached to a record twice, however it is
+   * spaced, but may be attached to another record or under another year. */
+  ok (ka_sources_attach (sources, elder, 1851, "  Letter from\n her   aunt ", &error), error);
+  g_assert_cmpuint (ka_sources_count (sources, elder), ==, 4);
+  ok (ka_sources_attach (sources, younger, 1851, "Letter from her aunt", &error), error);
+  ok (ka_sources_attach (sources, younger, 1852, "Letter from her aunt", &error), error);
+  g_assert_cmpuint (ka_sources_count (sources, younger), ==, 3);
+
+  /* Removing one leaves the rest, and the other record's, alone. */
+  ok (ka_sources_remove (sources, elder, 1851, CENSUS_1851, &error), error);
+  ok (ka_sources_remove (sources, younger, 1852, "Letter from her aunt", &error), error);
+  ok (ka_sources_remove (sources, younger, 1851, "Letter from her aunt", &error), error);
+  assert_sources (sources, tree,
+                  "I1: 1850 Baptism, St Mary | 1851 Letter from her aunt"
+                  " | 1871 Census: wife of Ellis Reed; I5: 1911 Census: Ada, 7");
+  /* One that is not there is not an error. */
+  ok (ka_sources_remove (sources, elder, 1851, CENSUS_1851, &error), error);
+  ok (ka_sources_remove (sources, person (tree, "I3"), 1851, CENSUS_1851, &error), error);
+  g_assert_cmpuint (ka_sources_count (sources, elder), ==, 3);
+
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+  forget_sources (path);
+  g_remove (path);
+  g_free (path);
+}
+
+static void
+test_source_year_and_note_as_typed (void)
+{
+  g_assert_cmpint (ka_source_parse_year ("1851"), ==, 1851);
+  g_assert_cmpint (ka_source_parse_year ("  1851\t"), ==, 1851);
+  g_assert_cmpint (ka_source_parse_year ("851"), ==, 851);
+  g_assert_cmpint (ka_source_parse_year ("0851"), ==, 851);
+  g_assert_cmpint (ka_source_parse_year ("9999"), ==, 9999);
+  g_assert_cmpint (ka_source_parse_year ("1"), ==, 1);
+  g_assert_cmpint (ka_source_parse_year (NULL), ==, 0);
+  g_assert_cmpint (ka_source_parse_year (""), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("   "), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("0"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("0000"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("18511"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("99999999999999999999"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("-1851"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("+1851"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("1851.0"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("18 51"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("c. 1851"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("1851 census"), ==, 0);
+  g_assert_cmpint (ka_source_parse_year ("\u0661\u0668\u0665\u0661"), ==, 0);
+
+  struct { const char *typed, *note; } notes[] = {
+    { "Census", "Census" },
+    { "  Census,  Lambeth \n", "Census, Lambeth" },
+    { "Census\r\nLambeth\tSurrey", "Census Lambeth Surrey" },
+    { "Bapt\u00eame \u2014 \u00c9glise; registre", "Bapt\u00eame \u2014 \u00c9glise; registre" },
+    { "a\u00a0b", "a b" },
+    { "bad \xff byte", "bad \ufffd byte" },
+    { "", NULL },
+    { " \t\n ", NULL },
+    { NULL, NULL },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (notes); i++)
+    {
+      char *note = ka_source_clean_note (notes[i].typed);
+      g_assert_cmpstr (note, ==, notes[i].note);
+      g_free (note);
+    }
+}
+
+static void
+test_sources_are_saved_with_the_tree (void)
+{
+  char *path = write_tree (ADAS);
+  char *file = ka_sources_file (path);
+  char *lineups_file = ka_lineups_file (path);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaSources *sources = ka_sources_open (tree, path);
+  GError *error = NULL;
+
+  /* Kept with the user's data, apart from the line-ups of the same tree. */
+  g_assert_true (g_str_has_prefix (file, g_get_tmp_dir ()));
+  g_assert_cmpstr (file, !=, lineups_file);
+  g_assert_false (g_file_test (file, G_FILE_TEST_EXISTS));
+
+  /* A note may hold the characters that a saved list is written with. */
+  const char *awkward = "Parish register; folio 12 \\ 13 = \u00abAda, fille de Jean\u00bb [sic] #2";
+  ok (ka_sources_attach (sources, person (tree, "I1"), 1851, CENSUS_1851, &error), error);
+  ok (ka_sources_attach (sources, person (tree, "I1"), 1850, awkward, &error), error);
+  ok (ka_sources_attach (sources, person (tree, "I5"), 1911, "Census: Ada, 7", &error), error);
+  g_assert_true (g_file_test (file, G_FILE_TEST_EXISTS));
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  /* The tree itself is not written to. */
+  char *gedcom = NULL;
+  g_assert_true (g_file_get_contents (path, &gedcom, NULL, NULL));
+  g_assert_cmpstr (gedcom, ==, ADAS);
+  g_free (gedcom);
+
+  tree = ka_tree_load_file (path, NULL);
+  sources = ka_sources_open (tree, path);
+  char *expected = g_strdup_printf ("I1: 1850 %s | 1851 " CENSUS_1851 "; I5: 1911 Census: Ada, 7",
+                                    awkward);
+  assert_sources (sources, tree, expected);
+  g_assert_cmpuint (ka_sources_get_unmatched (sources), ==, 0);
+  g_free (expected);
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  /* Another tree has none of them, even one with the same file name. */
+  char *folder = g_dir_make_tmp ("kinship-atlas-other-XXXXXX", NULL);
+  char *base = g_path_get_basename (path);
+  char *other = g_build_filename (folder, base, NULL);
+  g_assert_true (g_file_set_contents (other, ADAS, -1, NULL));
+  tree = ka_tree_load_file (other, NULL);
+  sources = ka_sources_open (tree, other);
+  assert_sources (sources, tree, "");
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+  g_remove (other);
+  g_rmdir (folder);
+  g_free (other);
+  g_free (base);
+  g_free (folder);
+
+  /* The file goes when the last source does. */
+  tree = ka_tree_load_file (path, NULL);
+  sources = ka_sources_open (tree, path);
+  ok (ka_sources_remove (sources, person (tree, "I1"), 1851, CENSUS_1851, &error), error);
+  ok (ka_sources_remove (sources, person (tree, "I1"), 1850, awkward, &error), error);
+  g_assert_true (g_file_test (file, G_FILE_TEST_EXISTS));
+  ok (ka_sources_remove (sources, person (tree, "I5"), 1911, "Census: Ada, 7", &error), error);
+  g_assert_false (g_file_test (file, G_FILE_TEST_EXISTS));
+  assert_sources (sources, tree, "");
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  /* A damaged file is the same as none, and what can be read of a file that
+   * was edited by hand is read. */
+  g_assert_true (g_file_set_contents (file, "not a key file\n\xff\xfe", -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  sources = ka_sources_open (tree, path);
+  assert_sources (sources, tree, "");
+  ka_sources_free (sources);
+  g_assert_true (g_file_set_contents (
+                   file,
+                   "[sources-1]\nperson-id=I1\nperson-name=Ada Moss\nperson-born=1850\n"
+                   "years=1861;soon;0;1851;1851;1841;\n"
+                   "notes=Census 1861;No year;Year nought;" CENSUS_1851 ";" CENSUS_1851 ";;\n"
+                   "[sources-2]\nperson-name=Nobody\nyears=1900;\nnotes=No record;\n"
+                   "[sources-3]\nperson-id=I5\nperson-name=Ada Moss\nperson-born=1904\n"
+                   "years=1911;1921;\n"
+                   "[other]\nyears=1;\n", -1, NULL));
+  sources = ka_sources_open (tree, path);
+  assert_sources (sources, tree, "I1: 1851 " CENSUS_1851 " | 1861 Census 1861");
+  g_assert_cmpuint (ka_sources_get_unmatched (sources), ==, 0);
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  g_remove (file);
+  g_remove (path);
+  g_free (lineups_file);
+  g_free (file);
+  g_free (path);
+}
+
+static void
+test_sources_survive_a_changed_file (void)
+{
+  char *path = write_tree (ADAS);
+  char *file = ka_sources_file (path);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaSources *sources = ka_sources_open (tree, path);
+  GError *error = NULL;
+
+  ok (ka_sources_attach (sources, person (tree, "I1"), 1851, CENSUS_1851, &error), error);
+  ok (ka_sources_attach (sources, person (tree, "I5"), 1911, "Census: Ada, 7", &error), error);
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  /* The file is renumbered, the two Adas swapping IDs. The census stays
+   * with the Ada it was attached to, who is recognised by her birth date. */
+  const char *renumbered =
+    "0 HEAD\n"
+    "0 @I5@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE 1850\n1 FAMS @F1@\n"
+    "0 @P3@ INDI\n1 NAME Robin /Moss/\n1 BIRT\n2 DATE 1876\n1 FAMC @F1@\n1 FAMS @F2@\n"
+    "0 @I1@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE 1904\n1 FAMC @F2@\n"
+    "0 @F1@ FAM\n1 WIFE @I5@\n1 CHIL @P3@\n"
+    "0 @F2@ FAM\n1 HUSB @P3@\n1 CHIL @I1@\n"
+    "0 TRLR\n";
+  g_assert_true (g_file_set_contents (path, renumbered, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  sources = ka_sources_open (tree, path);
+  g_assert_cmpint (person (tree, "I5")->birth_year, ==, 1850);
+  assert_sources (sources, tree, "I5: 1851 " CENSUS_1851 "; I1: 1911 Census: Ada, 7");
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  /* The saved file was brought up to date, so that the next renumbering is
+   * measured from this one. */
+  char *saved = NULL;
+  g_assert_true (g_file_get_contents (file, &saved, NULL, NULL));
+  g_assert_nonnull (strstr (saved, "person-id=I5\nperson-name=Ada Moss\nperson-born=1850\n"));
+  g_assert_nonnull (strstr (saved, "person-id=I1\nperson-name=Ada Moss\nperson-born=1904\n"));
+  g_free (saved);
+
+  /* The elder Ada is deleted from the file. Her census cannot be shown, and
+   * does not go to the Ada who is left, but it is not thrown away. */
+  const char *without_elder =
+    "0 HEAD\n"
+    "0 @P3@ INDI\n1 NAME Robin /Moss/\n1 BIRT\n2 DATE 1876\n1 FAMS @F2@\n"
+    "0 @I1@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE 1904\n1 FAMC @F2@\n"
+    "0 @F2@ FAM\n1 HUSB @P3@\n1 CHIL @I1@\n"
+    "0 TRLR\n";
+  g_assert_true (g_file_set_contents (path, without_elder, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  sources = ka_sources_open (tree, path);
+  assert_sources (sources, tree, "I1: 1911 Census: Ada, 7");
+  g_assert_cmpuint (ka_sources_get_unmatched (sources), ==, 1);
+  /* Other changes are saved without losing it. */
+  ok (ka_sources_attach (sources, person (tree, "P3"), 1881, "Census: Robin, 5", &error), error);
+  ok (ka_sources_remove (sources, person (tree, "I1"), 1911, "Census: Ada, 7", &error), error);
+  ok (ka_sources_remove (sources, person (tree, "P3"), 1881, "Census: Robin, 5", &error), error);
+  assert_sources (sources, tree, "");
+  g_assert_true (g_file_test (file, G_FILE_TEST_EXISTS));
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  /* It is there again when she is back. */
+  g_assert_true (g_file_set_contents (path, renumbered, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  sources = ka_sources_open (tree, path);
+  assert_sources (sources, tree, "I5: 1851 " CENSUS_1851);
+  g_assert_cmpuint (ka_sources_get_unmatched (sources), ==, 0);
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  /* Two saved records that are one record in the tree are put together. */
+  g_assert_true (g_file_set_contents (
+                   file,
+                   "[sources-1]\nperson-id=I5\nperson-name=Ada Moss\nperson-born=1850\n"
+                   "years=1851;1871;\nnotes=" CENSUS_1851 ";Census 1871;\n"
+                   "[sources-2]\nperson-id=X9\nperson-name=Ada Moss\nperson-born=1850\n"
+                   "years=1851;1861;\nnotes=" CENSUS_1851 ";Census 1861;\n", -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  sources = ka_sources_open (tree, path);
+  assert_sources (sources, tree, "I5: 1851 " CENSUS_1851 " | 1861 Census 1861 | 1871 Census 1871");
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+  g_assert_true (g_file_get_contents (file, &saved, NULL, NULL));
+  g_assert_null (strstr (saved, "X9"));
+  g_assert_null (strstr (saved, "sources-2"));
+  g_free (saved);
+
+  g_remove (file);
+  g_remove (path);
+  g_free (file);
+  g_free (path);
+}
+
+static void
+test_sources_stay_with_their_record (void)
+{
+  char *path = write_tree (MARYS);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  KaSources *sources = ka_sources_open (tree, path);
+  GError *error = NULL;
+
+  /* One Mary has a source; the other is then chosen to stand in her place. */
+  ok (ka_sources_attach (sources, person (tree, "I2"), 1921, "Census: wife of Tom", &error),
+      error);
+  ok (ka_lineups_mark (lineups, person (tree, "I2"), &error), error);
+  ok (ka_lineups_choose (lineups, ka_lineups_for_place (lineups, person (tree, "I2")), 1,
+                         &error), error);
+  assert_relatives (tree, "I3", "I4=Mother I1=Father I5=Grandfather");
+
+  /* The source is about the record, not the place: it has not moved, and
+   * the chosen record gains one only by having it attached. */
+  assert_sources (sources, tree, "I2: 1921 Census: wife of Tom");
+  ok (ka_sources_attach (sources, person (tree, "I4"), 1901, "Census: daughter of Abel",
+                         &error), error);
+  ok (ka_lineups_discard (lineups, ka_lineups_for_place (lineups, person (tree, "I2")),
+                          NULL, &error), error);
+  assert_sources (sources, tree,
+                  "I2: 1921 Census: wife of Tom; I4: 1901 Census: daughter of Abel");
+
+  ka_sources_free (sources);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+  forget_sources (path);
+  forget_lineups (path);
+  g_remove (path);
+  g_free (path);
+}
+
+static void
+test_source_year_against_a_birth (void)
+{
+  struct { const char *birth; int earliest, latest; } bounds[] = {
+    { "1850", 1850, 1850 },
+    { "12 JAN 1850", 1850, 1850 },
+    { "ABT 1850", 1850, 1850 },
+    { "EST 1850", 1850, 1850 },
+    { "CAL 3 MAR 1850", 1850, 1850 },
+    { "BEF 1850", 0, 1850 },
+    { " bef. 2 FEB 1850", 0, 1850 },
+    { "AFT 1850", 1850, 0 },
+    { "BET 1850 AND 1855", 1850, 1855 },
+    { "BET 1 JAN 1850 AND 31 DEC 1855", 1850, 1855 },
+    { "FROM 1850 TO 1855", 1850, 1855 },
+    { "FROM 1850", 1850, 0 },
+    { "TO 1855", 0, 1855 },
+    { "850", 850, 850 },
+    { NULL, 0, 0 },
+    { "", 0, 0 },
+    { "12 JAN", 0, 0 },
+    { "unknown", 0, 0 },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (bounds); i++)
+    {
+      int earliest = -1, latest = -1;
+      ka_date_year_bounds (bounds[i].birth, &earliest, &latest);
+      g_assert_cmpint (earliest, ==, bounds[i].earliest);
+      g_assert_cmpint (latest, ==, bounds[i].latest);
+    }
+
+  struct { int year; const char *birth; KaFit fit; } fits[] = {
+    /* Born by then: the year of the birth itself fits, as a baptism would. */
+    { 1851, "1850", KA_FIT_YES },
+    { 1850, "1850", KA_FIT_YES },
+    { 1850, "30 DEC 1850", KA_FIT_YES },
+    { 1999, "1850", KA_FIT_YES },
+    /* Not born yet. */
+    { 1849, "1850", KA_FIT_NO },
+    { 1851, "1904", KA_FIT_NO },
+    { 1, "1850", KA_FIT_NO },
+    /* An approximate year is compared as it is written. */
+    { 1851, "ABT 1850", KA_FIT_YES },
+    { 1849, "ABT 1850", KA_FIT_NO },
+    /* "Before 1850" says when she was born by, not when she was not. */
+    { 1850, "BEF 1850", KA_FIT_YES },
+    { 1861, "BEF 1850", KA_FIT_YES },
+    { 1849, "BEF 1850", KA_FIT_MAYBE },
+    { 1700, "BEF 1850", KA_FIT_MAYBE },
+    /* "After 1850" is the other way round. */
+    { 1849, "AFT 1850", KA_FIT_NO },
+    { 1850, "AFT 1850", KA_FIT_MAYBE },
+    { 1900, "AFT 1850", KA_FIT_MAYBE },
+    /* Between two years: only in between is it open. */
+    { 1849, "BET 1850 AND 1855", KA_FIT_NO },
+    { 1850, "BET 1850 AND 1855", KA_FIT_MAYBE },
+    { 1854, "BET 1850 AND 1855", KA_FIT_MAYBE },
+    { 1855, "BET 1850 AND 1855", KA_FIT_YES },
+    /* Nothing to go by. */
+    { 1851, NULL, KA_FIT_UNKNOWN },
+    { 1851, "", KA_FIT_UNKNOWN },
+    { 1851, "12 JAN", KA_FIT_UNKNOWN },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (fits); i++)
+    g_assert_cmpint (ka_source_fits_birth (fits[i].year, fits[i].birth), ==, fits[i].fit);
+
+  char *shown = ka_date_short ("BEF 1850");
+  g_assert_cmpstr (shown, ==, "before 1850");
+  g_free (shown);
+  g_assert_null (ka_date_short (NULL));
+}
+
+/* The sources of a line-up itself, then how each fits every candidate:
+ * "1851 Census: I1=yes I5=no". A candidate that is no longer in the tree is
+ * "-", as in lineups_text. */
+static char *
+lineup_sources_text (const KaLineup *lineup)
+{
+  static const char *const words[] = { "unknown", "yes", "no", "maybe" };
+  GString *text = g_string_new (NULL);
+
+  for (guint i = 0; i < lineup->sources->len; i++)
+    {
+      const KaSource *source = g_ptr_array_index (lineup->sources, i);
+      g_string_append_printf (text, "%s%d %s:", i > 0 ? "; " : "", source->year, source->note);
+      for (guint j = 0; j < lineup->candidates->len; j++)
+        {
+          KaLineupRecord *record = g_ptr_array_index (lineup->candidates, j);
+          g_string_append_printf (text, " %s=%s", record->person != NULL ? record->person->id : "-",
+                                  words[ka_lineup_source_fits (lineup, j, source->year)]);
+        }
+    }
+  return g_string_free (text, FALSE);
+}
+
+static void
+assert_lineup_sources (const KaLineup *lineup, const char *expected)
+{
+  char *actual = lineup_sources_text (lineup);
+  g_assert_cmpstr (actual, ==, expected);
+  g_free (actual);
+}
+
+static void
+test_lineup_source_is_checked_against_each_candidate (void)
+{
+  char *path = write_tree (ADAS);
+  char *file = ka_lineups_file (path);
+  char *sources_file = ka_sources_file (path);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  KaSources *sources = ka_sources_open (tree, path);
+  GError *error = NULL;
+
+  /* The elder Ada is uncertain and nothing is chosen. The 1851 census is
+   * added to the line-up, not to either Ada. */
+  ok (ka_lineups_mark (lineups, person (tree, "I1"), &error), error);
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  assert_lineup_sources (lineup, "");
+  ok (ka_lineups_add_source (lineups, lineup, 1851, "  " CENSUS_1851 "\n", &error), error);
+  g_assert_null (ka_lineup_get_chosen (lineup));
+  g_assert_cmpuint (ka_sources_count (sources, person (tree, "I1")), ==, 0);
+  g_assert_cmpuint (ka_sources_count (sources, person (tree, "I5")), ==, 0);
+  g_assert_false (g_file_test (sources_file, G_FILE_TEST_EXISTS));
+
+  /* It fits the Ada born in 1850 and not the one born in 1904. */
+  assert_lineup_sources (lineup, "1851 " CENSUS_1851 ": I1=yes I5=no");
+  char *born = ka_lineup_get_birth (lineup, 1);
+  g_assert_cmpstr (born, ==, "1904");
+  g_free (born);
+
+  /* Each source is checked on its own, earliest first; the same one is not
+   * added twice. */
+  ok (ka_lineups_add_source (lineups, lineup, 1911, "Census: Ada, 7", &error), error);
+  ok (ka_lineups_add_source (lineups, lineup, 1841, "Census", &error), error);
+  ok (ka_lineups_add_source (lineups, lineup, 1851, CENSUS_1851, &error), error);
+  assert_lineup_sources (lineup,
+                         "1841 Census: I1=no I5=no; 1851 " CENSUS_1851 ": I1=yes I5=no; "
+                         "1911 Census: Ada, 7: I1=yes I5=yes");
+  ok (ka_lineups_remove_source (lineups, lineup, 1841, "Census", &error), error);
+  ok (ka_lineups_remove_source (lineups, lineup, 1841, "Census", &error), error);
+  ok (ka_lineups_remove_source (lineups, lineup, 1911, "Census: Ada, 7", &error), error);
+  assert_lineup_sources (lineup, "1851 " CENSUS_1851 ": I1=yes I5=no");
+
+  /* A record added to the line-up later is checked like the rest. */
+  ok (ka_lineups_add_candidate (lineups, lineup, person (tree, "I3"), &error), error);
+  assert_lineup_sources (lineup, "1851 " CENSUS_1851 ": I1=yes I5=no I3=no");
+  ok (ka_lineups_remove_candidate (lineups, lineup, 2, &error), error);
+
+  /* Choosing a record does not take them out of the line-up: the cards are
+   * still checked against them. */
+  ok (ka_lineups_choose (lineups, lineup, 0, &error), error);
+  assert_lineup_sources (lineup, "1851 " CENSUS_1851 ": I1=yes I5=no");
+  ok (ka_lineups_choose (lineups, lineup, -1, &error), error);
+  ka_sources_free (sources);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* They are saved with the line-up. */
+  char *saved = NULL;
+  g_assert_true (g_file_get_contents (file, &saved, NULL, NULL));
+  g_assert_nonnull (strstr (saved, "source-years=1851;\nsource-notes=" CENSUS_1851 ";\n"));
+  g_free (saved);
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  assert_lineups (lineups, tree, "I1? [I1 I5]");
+  assert_lineup_sources (lineup, "1851 " CENSUS_1851 ": I1=yes I5=no");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* The younger Ada is deleted from the file, and the elder's birth is now
+   * only known to be before 1850. The record that is gone is judged by the
+   * birth it had; the elder's is too loose to say for 1845. */
+  const char *changed =
+    "0 HEAD\n"
+    "0 @I1@ INDI\n1 NAME Ada /Moss/\n1 BIRT\n2 DATE BEF 1850\n"
+    "0 TRLR\n";
+  g_assert_true (g_file_set_contents (path, changed, -1, NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  sources = ka_sources_open (tree, path);
+  lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  g_assert_nonnull (lineup);
+  ok (ka_lineups_add_source (lineups, lineup, 1845, "Baptism", &error), error);
+  assert_lineup_sources (lineup, "1845 Baptism: I1=maybe -=no; 1851 " CENSUS_1851 ": I1=yes -=no");
+  born = ka_lineup_get_birth (lineup, 0);
+  g_assert_cmpstr (born, ==, "before 1850");
+  g_free (born);
+  born = ka_lineup_get_birth (lineup, 1);
+  g_assert_cmpstr (born, ==, "1904");
+  g_free (born);
+
+  /* Discarding the line-up does not throw its sources away: they are about
+   * the uncertain person, and go to that person's own record. */
+  ok (ka_sources_attach (sources, person (tree, "I1"), 1851, CENSUS_1851, &error), error);
+  ok (ka_lineups_discard (lineups, lineup, sources, &error), error);
+  assert_lineups (lineups, tree, "");
+  assert_sources (sources, tree, "I1: 1845 Baptism | 1851 " CENSUS_1851);
+  g_assert_false (g_file_test (file, G_FILE_TEST_EXISTS));
+  ka_sources_free (sources);
+  ka_lineups_free (lineups);
+
+  sources = ka_sources_open (tree, path);
+  assert_sources (sources, tree, "I1: 1845 Baptism | 1851 " CENSUS_1851);
+  ka_sources_free (sources);
+  ka_tree_free (tree);
+
+  /* What can be read of a file that was edited by hand is read. */
+  g_assert_true (g_file_set_contents (path, ADAS, -1, NULL));
+  g_assert_true (g_file_set_contents (
+                   file,
+                   "[lineup-1]\nperson-id=I1\nperson-name=Ada Moss\nperson-born=1850\n"
+                   "candidate-ids=I1;I5;\ncandidate-names=Ada Moss;Ada Moss;\n"
+                   "candidate-born=1850;1904;\nchosen=0\n"
+                   "source-years=1861;soon;1851;1851;1841;\n"
+                   "source-notes=Census 1861;No year;" CENSUS_1851 ";" CENSUS_1851 ";;\n", -1,
+                   NULL));
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  lineup = ka_lineups_for_place (lineups, person (tree, "I1"));
+  assert_lineup_sources (lineup,
+                         "1851 " CENSUS_1851 ": I1=yes I5=no; 1861 Census 1861: I1=yes I5=no");
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  forget_sources (path);
+  forget_lineups (path);
+  g_remove (path);
+  g_free (sources_file);
+  g_free (file);
+  g_free (path);
+}
+
+/* The sources a record has, as ka_lineups_sources_of gives them: "1851
+ * Census | 1861 Census <I2", the second having come from the line-up about
+ * I2. */
+static char *
+held_text (KaLineups *lineups, KaSources *sources, KaTree *tree, const char *id)
+{
+  GPtrArray *held = ka_lineups_sources_of (lineups, sources, person (tree, id));
+  GString *text = g_string_new (NULL);
+  for (guint i = 0; i < held->len; i++)
+    {
+      const KaHeldSource *source = g_ptr_array_index (held, i);
+      g_string_append_printf (text, "%s%d %s", i > 0 ? " | " : "", source->year, source->note);
+      if (source->lineup != NULL)
+        g_string_append_printf (text, " <%s", source->lineup->place->person->id);
+    }
+  g_ptr_array_unref (held);
+  return g_string_free (text, FALSE);
+}
+
+static void
+assert_held (KaLineups *lineups, KaSources *sources, KaTree *tree, const char *id,
+             const char *expected)
+{
+  char *actual = held_text (lineups, sources, tree, id);
+  g_assert_cmpstr (actual, ==, expected);
+  g_free (actual);
+}
+
+static void
+test_lineup_sources_follow_the_record_chosen (void)
+{
+  char *path = write_tree (MARYS);
+  KaTree *tree = ka_tree_load_file (path, NULL);
+  KaLineups *lineups = ka_lineups_open (tree, path);
+  KaSources *sources = ka_sources_open (tree, path);
+  GError *error = NULL;
+
+  /* Each Mary has a source of her own. The Mary in the family is uncertain,
+   * and two sources are added to her line-up while it is undecided. */
+  ok (ka_sources_attach (sources, person (tree, "I2"), 1930, "Electoral roll", &error), error);
+  ok (ka_sources_attach (sources, person (tree, "I4"), 1901, "Census: daughter of Abel",
+                         &error), error);
+  ok (ka_lineups_mark (lineups, person (tree, "I2"), &error), error);
+  KaLineup *lineup = ka_lineups_for_place (lineups, person (tree, "I2"));
+  ok (ka_lineups_add_source (lineups, lineup, 1921, "Census: wife of Tom", &error), error);
+  ok (ka_lineups_add_source (lineups, lineup, 1901, "Census: Mary, 2", &error), error);
+
+  /* Undecided, they are nobody's. */
+  assert_held (lineups, sources, tree, "I2", "1930 Electoral roll");
+  assert_held (lineups, sources, tree, "I4", "1901 Census: daughter of Abel");
+
+  /* The other Mary is accepted: they follow her, listed with her own by
+   * year, her own first within a year. The Mary ruled out keeps only hers. */
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  assert_held (lineups, sources, tree, "I4",
+               "1901 Census: daughter of Abel | 1901 Census: Mary, 2 <I2 | "
+               "1921 Census: wife of Tom <I2");
+  assert_held (lineups, sources, tree, "I2", "1930 Electoral roll");
+  /* They are still the line-up's, to check the cards against. */
+  assert_lineup_sources (lineup, "1901 Census: Mary, 2: I2=no I4=yes; "
+                                 "1921 Census: wife of Tom: I2=yes I4=yes");
+  g_assert_cmpuint (ka_sources_count (sources, person (tree, "I4")), ==, 1);
+
+  /* One added once the choice is made goes with it too, and one she already
+   * has herself is not listed twice. */
+  ok (ka_lineups_add_source (lineups, lineup, 1911, "Census: Mary, 12", &error), error);
+  ok (ka_lineups_add_source (lineups, lineup, 1901, "Census: daughter of Abel", &error), error);
+  assert_held (lineups, sources, tree, "I4",
+               "1901 Census: daughter of Abel | 1901 Census: Mary, 2 <I2 | "
+               "1911 Census: Mary, 12 <I2 | 1921 Census: wife of Tom <I2");
+  ok (ka_lineups_remove_source (lineups, lineup, 1901, "Census: daughter of Abel", &error),
+      error);
+  ok (ka_lineups_remove_source (lineups, lineup, 1911, "Census: Mary, 12", &error), error);
+
+  /* The choice is switched: they go to the record that is kept now. */
+  ok (ka_lineups_choose (lineups, lineup, 0, &error), error);
+  assert_held (lineups, sources, tree, "I2",
+               "1901 Census: Mary, 2 <I2 | 1921 Census: wife of Tom <I2 | 1930 Electoral roll");
+  assert_held (lineups, sources, tree, "I4", "1901 Census: daughter of Abel");
+
+  /* The choice is undone: they are the line-up's alone again. */
+  ok (ka_lineups_choose (lineups, lineup, -1, &error), error);
+  assert_held (lineups, sources, tree, "I2", "1930 Electoral roll");
+  assert_held (lineups, sources, tree, "I4", "1901 Census: daughter of Abel");
+  g_assert_cmpuint (lineup->sources->len, ==, 2);
+
+  /* Taking the chosen record out of the line-up undoes the choice as well. */
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  ok (ka_lineups_remove_candidate (lineups, lineup, 1, &error), error);
+  assert_held (lineups, sources, tree, "I4", "1901 Census: daughter of Abel");
+  g_assert_cmpuint (lineup->sources->len, ==, 2);
+  ok (ka_lineups_add_candidate (lineups, lineup, person (tree, "I4"), &error), error);
+  ok (ka_lineups_choose (lineups, lineup, 1, &error), error);
+  ka_sources_free (sources);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+
+  /* They are with the record chosen when the tree is opened again, */
+  tree = ka_tree_load_file (path, NULL);
+  lineups = ka_lineups_open (tree, path);
+  sources = ka_sources_open (tree, path);
+  assert_lineups (lineups, tree, "I2=I4 [I2 I4]");
+  assert_held (lineups, sources, tree, "I4",
+               "1901 Census: daughter of Abel | 1901 Census: Mary, 2 <I2 | "
+               "1921 Census: wife of Tom <I2");
+  /* with or without sources of the record's own to go with, */
+  assert_held (lineups, NULL, tree, "I4",
+               "1901 Census: Mary, 2 <I2 | 1921 Census: wife of Tom <I2");
+  assert_held (NULL, sources, tree, "I4", "1901 Census: daughter of Abel");
+
+  /* and when the line-up is discarded they stay on the record that was
+   * kept, attached to it like any other. */
+  lineup = ka_lineups_for_place (lineups, person (tree, "I2"));
+  ok (ka_lineups_discard (lineups, lineup, sources, &error), error);
+  assert_lineups (lineups, tree, "");
+  assert_sources (sources, tree,
+                  "I2: 1930 Electoral roll; I4: 1901 Census: daughter of Abel | "
+                  "1901 Census: Mary, 2 | 1921 Census: wife of Tom");
+  assert_held (lineups, sources, tree, "I4",
+               "1901 Census: daughter of Abel | 1901 Census: Mary, 2 | "
+               "1921 Census: wife of Tom");
+
+  ka_sources_free (sources);
+  ka_lineups_free (lineups);
+  ka_tree_free (tree);
+  forget_sources (path);
+  forget_lineups (path);
+  g_remove (path);
+  g_free (path);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1288,7 +2032,7 @@ main (int argc, char **argv)
   char *state = g_dir_make_tmp ("kinship-atlas-test-XXXXXX", NULL);
   g_assert_nonnull (state);
   g_setenv ("XDG_STATE_HOME", state, TRUE);
-  /* And their line-ups: those are kept with the user's data. */
+  /* And their line-ups and sources: those are kept with the user's data. */
   char *data = g_build_filename (state, "data", NULL);
   g_setenv ("XDG_DATA_HOME", data, TRUE);
 
@@ -1329,15 +2073,28 @@ main (int argc, char **argv)
   g_test_add_func ("/lineup/awkward-records", test_lineup_of_awkward_records);
   g_test_add_func ("/lineup/many-namesakes", test_many_namesakes_are_not_lined_up_unasked);
 
+  g_test_add_func ("/source/attached-to-one-record", test_source_is_attached_to_one_record);
+  g_test_add_func ("/source/as-typed", test_source_year_and_note_as_typed);
+  g_test_add_func ("/source/saved-with-the-tree", test_sources_are_saved_with_the_tree);
+  g_test_add_func ("/source/changed-file", test_sources_survive_a_changed_file);
+  g_test_add_func ("/source/stay-with-their-record", test_sources_stay_with_their_record);
+  g_test_add_func ("/source/year-against-a-birth", test_source_year_against_a_birth);
+  g_test_add_func ("/source/in-a-lineup", test_lineup_source_is_checked_against_each_candidate);
+  g_test_add_func ("/source/follow-the-record-chosen",
+                   test_lineup_sources_follow_the_record_chosen);
+
   int status = g_test_run ();
   char *folder = g_build_filename (state, "kinship-atlas", NULL);
   char *data_folder = g_build_filename (data, "kinship-atlas", NULL);
   char *lineups_folder = g_build_filename (data_folder, "lineups", NULL);
+  char *sources_folder = g_build_filename (data_folder, "sources", NULL);
   g_rmdir (lineups_folder);
+  g_rmdir (sources_folder);
   g_rmdir (data_folder);
   g_rmdir (data);
   g_rmdir (folder);
   g_rmdir (state);
+  g_free (sources_folder);
   g_free (lineups_folder);
   g_free (data_folder);
   g_free (data);

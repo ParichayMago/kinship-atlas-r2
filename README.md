@@ -57,7 +57,8 @@ happen:
   panel.
 - A line-up appears under their name: the records that might be this person,
   side by side as cards. Each card shows the record's name, its birth year
-  (and death year when recorded) and its record ID. The line-up starts with
+  (and death year when recorded), its record ID and how many sources it has
+  (see [Sources](#sources)). The line-up starts with
   the record itself and any others with the same name, so marking the elder
   Ada Moss lines up "Ada Moss, b. 1850, Record I1" beside "Ada Moss, b. 1904,
   Record I5". (With more than six namesakes it starts with the record alone.)
@@ -102,7 +103,8 @@ there. A choice is never final:
   switches to that record.
 - **Undo Choice** (Alt+U) goes back to undecided, placeholder and all.
 - **Discard Line-up** (Alt+D) removes the uncertain mark and the line-up, and
-  shows the tree as the file has it.
+  shows the tree as the file has it. Sources that were added to the line-up
+  itself are kept (see [Sources](#sources)).
 
 ### Records that cannot be the person
 
@@ -136,6 +138,112 @@ so a choice survives the file being renumbered by another program. If a
 candidate is no longer in the file, its card says so. If the uncertain person
 themself cannot be found, the line-up is not shown, a notice says that it has
 been kept, and it comes back if the person does.
+
+## Sources
+
+A source is something you have found about a person: a census return, a parish
+register, a letter. Select the person and press **Sources** (Alt+S), above the
+chart. The number on the button is how many sources that record has, and the
+list it opens shows them, earliest first, each with its year, its note in
+full and the record it is attached to.
+
+To attach one, type the year it dates from ("1851") and a note saying what it
+is and what it says, then press **Attach** or Enter. A source needs both, and
+the year has to be a whole number; the list says so if either is missing. The
+✕ beside a source removes it, and **Undo** puts it straight back if that was a
+slip.
+
+A source is attached to one record, never to a name. The 1851 census attached
+to "Ada Moss b. 1850" (I1) is not among the sources of "Ada Moss b. 1904" (I5).
+
+### Counting sources in a line-up
+
+Every card in a line-up says how many sources its record has, beside its year
+and record ID: "No sources", "1 source", "2 sources". With the 1851 census
+attached to the elder Ada, her card reads "1 source" and the younger's "No
+sources", which is what there is to go on when judging which Ada it supports.
+The counts change the moment a source is attached or removed.
+
+The count is a button (Alt+S moves between the counts and **Sources**). It
+opens that record's sources over the card, to read them and to attach or
+remove one from where you are, without opening the record or changing what is
+chosen. Each source in the list names the record it is attached to under its
+note, so the 1911 census on the younger Ada's card reads "Attached to Ada Moss
+b. 1904 (I5)" and cannot be taken for the elder's.
+
+A source attached to a record stays with that record whatever is chosen. A
+record that takes the uncertain person's place keeps its own sources and does
+not gain the placeholder's, and discarding a line-up leaves them as they were.
+Only the sources added to a line-up itself go with the choice (see below).
+
+### Checking a source against a line-up
+
+While a line-up is undecided you may have a source that is about the uncertain
+person without knowing which record it belongs to. **Add a Source…** (Alt+E),
+beside the line-up's description, adds it to the line-up itself: the same
+year and note, the same list with ✕ and **Undo**, but attached to no record
+until one is chosen. The list says of each "In this line-up, not attached to a
+record", and nobody's count changes.
+
+Every card is then marked, under its status, with whether the source's year
+fits the birth year of its record. With the 1851 census added to the elder
+Ada's line-up, her card reads "✓ 1851 fits: born 1850" and the younger's
+"✗ 1851 does not fit: born 1904". Each source the line-up has is one mark on
+each card, earliest first, and pointing at a mark shows the source's note. The
+marks appear the moment the source is added and go when it is removed.
+
+Only the birth is checked, and only a source from before it does not fit: one
+from the year of the birth fits, and so does one from long afterwards, or
+after the death. The birth is taken as the card shows it:
+
+- "born c. 1850" (about, estimated, calculated) is compared as 1850;
+- "born before 1850" fits a source from 1850 or later, and a source from
+  earlier "? may fit", since the file does not say how long before;
+- "born after 1850" does not fit a source from before 1850, and one from 1850
+  or later "? may fit";
+- a record with no birth year reads "? 1851 cannot be checked: no birth year".
+
+A record that has since left the file is checked against the birth it had.
+
+The marks are not a choice: nothing is chosen or ruled out by them.
+
+### When a record is accepted
+
+Press **Choose** on a card and the sources that were added in the line-up
+follow that record. They are its sources now: its card and its **Sources**
+button count them, and its list has them among its own, earliest first, each
+reading "Attached to Ada Moss b. 1850 (I1) · from the line-up". There they can
+be read and removed like any other. The records that were not chosen gain
+nothing.
+
+They go with the choice, wherever it goes:
+
+- **Choose** on another card moves them to that record.
+- **Undo Choice**, or taking the chosen card out, puts them back with the
+  line-up alone, attached to nobody, as they were while it was undecided.
+- A source added to the line-up after the choice goes straight onto the record
+  that was kept.
+- **Discard Line-up** leaves them attached to the record that was kept, like
+  any source of its own. Discarded while undecided, they are attached to the
+  uncertain person's own record, whom they were about. Either way nothing you
+  typed is lost.
+
+The cards keep their marks after a choice, and the line-up's own list then
+says of each source "Attached to Ada Moss b. 1850 (I1), the record chosen".
+
+A line-up's sources are saved with the line-up, whatever is chosen.
+
+### Where sources are kept
+
+Like line-ups, sources are your notes about a tree and the GEDCOM file is never
+changed. They are saved the moment you attach or remove one, in a small file
+per tree under `~/.local/share/kinship-atlas/sources/` (or under
+`$XDG_DATA_HOME`), and belong to the tree at that path.
+
+Each record's sources are remembered by record ID together with name and birth
+date, so they stay with the right Ada when another program renumbers the file.
+If a record is no longer in the file, its sources are not shown, a notice says
+that they have been kept, and they come back if the record does.
 
 ## Picking up where you left off
 
@@ -181,16 +289,17 @@ make test
 runs three suites:
 
 - `test-model`: reading GEDCOM, naming relationships, matching a remembered
-  person to a tree, and line-ups and what choosing does to the tree (no
+  person to a tree, line-ups and what choosing does to the tree, sources and
+  the records they stay with, and whether a source's year fits a birth (no
   display needed).
 - `test-ui`: the real window on a private Xvfb display, driven from code.
 - `test-e2e`: the built viewer on a private Xvfb display, driven with xdotool
-  keyboard and mouse input, including the file dialog, marking a person as
-  uncertain and choosing between the two Adas, and quitting and starting
-  again.
+  keyboard and mouse input, including the file dialog, attaching a source to
+  each Ada, marking a person as uncertain, choosing between the two Adas,
+  adding a source to the undecided line-up, and quitting and starting again.
 
-The tests keep their remembered session and their line-ups in a temporary
-folder, not yours.
+The tests keep their remembered session, their line-ups and their sources in a
+temporary folder, not yours.
 
 The display tests need `xvfb-run`, `Xvfb` and `xdotool`. Each is time-limited
 and closes the viewer and the display it started.
@@ -202,6 +311,7 @@ and closes the viewer and the display it started.
 - `src/session.c`: remembering the open tree and person between launches.
 - `src/lineup.c`: uncertain people, the records lined up for them, and the
   choices made, saved per tree.
+- `src/source.c`: the sources attached to records, saved per tree.
 - `src/chart.c`: the family chart.
 - `src/personcell.c`: a row in the people list and the relatives panel.
 - `src/window.c`, `src/main.c`: the window and the application.

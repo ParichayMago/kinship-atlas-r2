@@ -10,12 +10,12 @@ GLIB_LIBS := $(shell $(PKG_CONFIG) --libs gio-2.0)
 GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0)
 GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0) -lm
 
-MODEL_SRC := src/model.c src/kinship.c src/session.c src/lineup.c
+MODEL_SRC := src/model.c src/kinship.c src/session.c src/lineup.c src/source.c
 UI_SRC := src/chart.c src/personcell.c src/window.c
 HEADERS := $(wildcard src/*.h)
 
 # Headless GUI tests get their own X display and are stopped if they hang.
-HEADLESS := xvfb-run -a timeout 120
+HEADLESS := xvfb-run -a timeout 180
 
 .PHONY: all run test test-model test-ui test-e2e clean
 

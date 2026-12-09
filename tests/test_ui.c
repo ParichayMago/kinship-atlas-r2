@@ -8,6 +8,7 @@
 #include "lineup.h"
 #include "personcell.h"
 #include "session.h"
+#include "source.h"
 #include "window.h"
 
 #define FIXTURE FIXTURE_DIR "/family.ged"
@@ -49,12 +50,24 @@ forget_lineups (const char *path)
   g_free (file);
 }
 
+/* And as if no source had ever been attached to anyone in it. */
+static void
+forget_sources (const char *path)
+{
+  char *file = ka_sources_file (path);
+  g_remove (file);
+  g_free (file);
+}
+
 static KaWindow *
 open_window (const char *path)
 {
   forget_session ();
   if (path != NULL)
-    forget_lineups (path);
+    {
+      forget_lineups (path);
+      forget_sources (path);
+    }
   KaWindow *window = ka_window_new (application);
   gtk_widget_show (GTK_WIDGET (ka_window_get_window (window)));
   if (path != NULL)
@@ -2019,6 +2032,1268 @@ test_choice_that_cannot_be_saved (void)
   g_free (file);
 }
 
+/* ---- sources ----------------------------------------------------------- */
+
+#define CENSUS_1851 "Census, Lambeth: Ada Moss, daughter, aged 1"
+
+/* The button above the chart that counts the selected person's sources. */
+static GtkWidget *
+sources_button (KaWindow *window)
+{
+  GtkWidget *button = find_named (ka_window_get_person_heading (window), "person-sources");
+  g_assert_nonnull (button);
+  g_assert_true (gtk_widget_get_mapped (button));
+  return button;
+}
+
+/* The button on a card that counts that record's sources. */
+static GtkWidget *
+card_sources_button (KaWindow *window, const char *place_id, const char *id)
+{
+  GtkWidget *card = card_widget (window, place_id, id);
+  g_assert_nonnull (card);
+  GtkWidget *button = find_named (card, "candidate-sources");
+  g_assert_nonnull (button);
+  return button;
+}
+
+/* What a button that counts sources says. */
+static const char *
+count_on (GtkWidget *button)
+{
+  g_assert_true (gtk_widget_get_mapped (button));
+  return gtk_label_get_text (GTK_LABEL (gtk_bin_get_child (GTK_BIN (button))));
+}
+
+/* The count on each card of a line-up that is on show, left to right:
+ * "I1: 1 source; I5: No sources". The count has to be on the card, whole. */
+static void
+append_card_count (GtkWidget *card, gpointer user_data)
+{
+  GString *out = user_data;
+  if (!gtk_widget_get_visible (card))
+    return;
+
+  GtkWidget *button = find_named (card, "candidate-sources");
+  g_assert_nonnull (button);
+  GtkAllocation box, inner;
+  int x, y;
+  gtk_widget_get_allocation (card, &box);
+  gtk_widget_get_allocation (button, &inner);
+  g_assert_true (gtk_widget_translate_coordinates (button, card, 0, 0, &x, &y));
+  g_assert_cmpint (x, >=, 0);
+  g_assert_cmpint (y, >=, 0);
+  g_assert_cmpint (x + inner.width, <=, box.width);
+  g_assert_cmpint (y + inner.height, <=, box.height);
+
+  g_string_append_printf (out, "%s%s: %s", out->len > 0 ? "; " : "",
+                          gtk_widget_get_name (card) + strlen ("candidate-"), count_on (button));
+}
+
+static void
+assert_card_counts (KaWindow *window, const char *place_id, const char *expected)
+{
+  GtkWidget *cards = find_named (lineup_widget (window, place_id), "lineup-cards");
+  GString *out = g_string_new (NULL);
+  g_assert_nonnull (cards);
+  gtk_container_foreach (GTK_CONTAINER (cards), append_card_count, out);
+  g_assert_cmpstr (out->str, ==, expected);
+  g_string_free (out, TRUE);
+}
+
+/* Opens the sources behind a button that counts them, as a click does. */
+static GtkWidget *
+open_sources (GtkWidget *button)
+{
+  press (button);
+  GtkWidget *popover = GTK_WIDGET (gtk_menu_button_get_popover (GTK_MENU_BUTTON (button)));
+  for (int i = 0; i < 40 && !gtk_widget_get_mapped (popover); i++)
+    settle ();
+  g_assert_true (gtk_widget_get_mapped (popover));
+  return popover;
+}
+
+static void
+close_sources (GtkWidget *popover)
+{
+  gtk_popover_popdown (GTK_POPOVER (popover));
+  for (int i = 0; i < 40 && gtk_widget_get_mapped (popover); i++)
+    settle ();
+  g_assert_false (gtk_widget_get_mapped (popover));
+}
+
+static void
+append_source (GtkWidget *row, gpointer user_data)
+{
+  GString *out = user_data;
+  if (!gtk_widget_get_visible (row))
+    return;
+  g_assert_true (gtk_widget_get_mapped (find_named (row, "source-remove")));
+  g_assert_cmpstr (label_text (row, "source-record"), !=, "");
+  g_string_append_printf (out, "%s%s %s", out->len > 0 ? " | " : "",
+                          label_text (row, "source-year"), label_text (row, "source-note"));
+}
+
+/* Every source listed in an open popover names this record as the one it is
+ * attached to, in full, on the source's own row under its note. */
+static void
+assert_sources_attached_to (KaWindow *window, GtkWidget *popover, const char *record)
+{
+  GtkWidget *list = find_named (popover, "sources-list");
+  GList *rows = gtk_container_get_children (GTK_CONTAINER (list));
+  char *expected = g_strdup_printf ("Attached to %s", record);
+  guint n = 0;
+
+  for (GList *l = rows; l != NULL; l = l->next)
+    {
+      if (!gtk_widget_get_visible (l->data))
+        continue;
+      GtkWidget *label = find_named (l->data, "source-record");
+      g_assert_cmpstr (label_text (l->data, "source-record"), ==, expected);
+
+      PangoLayout *layout = gtk_label_get_layout (GTK_LABEL (label));
+      GdkRectangle row = place_in_window (window, l->data);
+      GdkRectangle box = place_in_window (window, label);
+      GdkRectangle note = place_in_window (window, find_named (l->data, "source-note"));
+      int width, height;
+      pango_layout_get_pixel_size (layout, &width, &height);
+      g_assert_false (pango_layout_is_ellipsized (layout));
+      g_assert_cmpint (width, <=, box.width);
+      g_assert_cmpint (height, <=, box.height);
+      g_assert_cmpint (box.y, >=, note.y + note.height);
+      g_assert_cmpint (box.x, ==, note.x);
+      g_assert_cmpint (box.y + box.height, <=, row.y + row.height);
+      n++;
+    }
+  g_assert_cmpuint (n, >, 0);
+  g_list_free (rows);
+  g_free (expected);
+}
+
+/* The sources listed in an open popover, top to bottom: "1851 Census | 1861
+ * Census". With none, the popover has to say so instead. */
+static void
+assert_sources_listed (GtkWidget *popover, const char *expected)
+{
+  GtkWidget *list = find_named (popover, "sources-list");
+  GtkWidget *empty = find_named (popover, "sources-empty");
+  GString *out = g_string_new (NULL);
+
+  g_assert_nonnull (list);
+  g_assert_nonnull (empty);
+  gtk_container_foreach (GTK_CONTAINER (list), append_source, out);
+  g_assert_cmpstr (out->str, ==, expected);
+  g_assert_true (gtk_widget_get_mapped (list) == (*expected != '\0'));
+  g_assert_true (gtk_widget_get_mapped (empty) == (*expected == '\0'));
+  g_string_free (out, TRUE);
+}
+
+/* What the popover says under the form, or NULL when it says nothing. */
+static const char *
+sources_message (GtkWidget *popover)
+{
+  GtkWidget *message = find_named (popover, "sources-message");
+  g_assert_nonnull (message);
+  return gtk_widget_get_mapped (message) ? gtk_label_get_text (GTK_LABEL (message)) : NULL;
+}
+
+static GtkEntry *
+source_entry (GtkWidget *popover, const char *name)
+{
+  GtkWidget *entry = find_named (popover, name);
+  g_assert_nonnull (entry);
+  g_assert_true (gtk_widget_get_mapped (entry));
+  return GTK_ENTRY (entry);
+}
+
+/* Types a year and a note into an open popover and presses "Attach". */
+static void
+attach_source (GtkWidget *popover, const char *year, const char *note)
+{
+  gtk_entry_set_text (source_entry (popover, "source-year-entry"), year);
+  gtk_entry_set_text (source_entry (popover, "source-note-entry"), note);
+  press (find_named (popover, "source-attach"));
+}
+
+/* Presses the cross on the listed source with this year and note. */
+static void
+remove_source (GtkWidget *popover, const char *year, const char *note)
+{
+  GtkWidget *list = find_named (popover, "sources-list");
+  GList *rows = gtk_container_get_children (GTK_CONTAINER (list));
+  GtkWidget *found = NULL;
+
+  for (GList *l = rows; l != NULL; l = l->next)
+    if (gtk_widget_get_visible (l->data) &&
+        strcmp (label_text (l->data, "source-year"), year) == 0 &&
+        strcmp (label_text (l->data, "source-note"), note) == 0)
+      found = l->data;
+  g_list_free (rows);
+  g_assert_nonnull (found);
+  press (find_named (found, "source-remove"));
+}
+
+static char *
+saved_sources (const char *path)
+{
+  char *file = ka_sources_file (path);
+  char *saved = NULL;
+  g_file_get_contents (file, &saved, NULL, NULL);
+  g_free (file);
+  return saved;
+}
+
+static void
+test_source_counts_on_the_cards (void)
+{
+  KaWindow *window = open_window (FIXTURE);
+
+  /* Nobody has a source to begin with: the button above the chart and both
+   * cards of the elder Ada's line-up say so. */
+  click_person (window, "I1");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  press (mark_button (window));
+  assert_card_counts (window, "I1", "I1: No sources; I5: No sources");
+  assert_side_by_side (window, card_widget (window, "I1", "I1"), card_widget (window, "I1", "I5"));
+
+  /* The 1851 census is attached to the elder Ada, from her own page. */
+  GtkWidget *popover = open_sources (sources_button (window));
+  g_assert_cmpstr (label_text (popover, "sources-title"), ==, "Sources for Ada Moss b. 1850 (I1)");
+  assert_sources_listed (popover, "");
+  g_assert_cmpstr (focused_widget (window), ==, "source-year-entry");
+  attach_source (popover, "1851", CENSUS_1851);
+  assert_sources_listed (popover, "1851 " CENSUS_1851);
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1850 (I1)");
+  g_assert_null (sources_message (popover));
+  g_assert_null (ka_window_get_notice (window));
+
+  /* The form is ready for the next one. */
+  g_assert_cmpstr (gtk_entry_get_text (source_entry (popover, "source-year-entry")), ==, "");
+  g_assert_cmpstr (gtk_entry_get_text (source_entry (popover, "source-note-entry")), ==, "");
+  g_assert_cmpstr (focused_widget (window), ==, "source-year-entry");
+
+  /* Her card counts it straight away, and the younger Ada's does not. */
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+  assert_card_counts (window, "I1", "I1: 1 source; I5: No sources");
+  close_sources (popover);
+  assert_card_counts (window, "I1", "I1: 1 source; I5: No sources");
+  assert_cards_shown (window, "I1", BOTH_ADAS);
+  assert_side_by_side (window, card_widget (window, "I1", "I1"), card_widget (window, "I1", "I5"));
+  g_assert_cmpstr (ka_window_get_selected (window)->id, ==, "I1");
+
+  /* It is saved at once, apart from the tree and from the line-up. */
+  char *saved = saved_sources (FIXTURE);
+  g_assert_nonnull (saved);
+  g_assert_nonnull (strstr (saved, "person-id=I1\nperson-name=Ada Moss\nperson-born=1850\n"
+                                   "years=1851;\nnotes=" CENSUS_1851 ";\n"));
+  g_free (saved);
+
+  /* A card's count opens that record's sources, where more can be attached
+   * without leaving the page: two for the younger Ada, from her card. */
+  popover = open_sources (card_sources_button (window, "I1", "I5"));
+  g_assert_cmpstr (label_text (popover, "sources-title"), ==, "Sources for Ada Moss b. 1904 (I5)");
+  assert_sources_listed (popover, "");
+  attach_source (popover, "1911", "Census: Ada, 7, at school");
+  attach_source (popover, "1905", "Baptism, St Mary");
+  assert_sources_listed (popover, "1905 Baptism, St Mary | 1911 Census: Ada, 7, at school");
+  /* Each source in the list names the record it sits with: the 1911 census
+   * is the younger Ada's, and says so. */
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1904 (I5)");
+  assert_card_counts (window, "I1", "I1: 1 source; I5: 2 sources");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+  g_assert_cmpstr (ka_window_get_selected (window)->id, ==, "I1");
+  close_sources (popover);
+
+  /* The elder's card lists what was attached from her page, as hers. */
+  popover = open_sources (card_sources_button (window, "I1", "I1"));
+  assert_sources_listed (popover, "1851 " CENSUS_1851);
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1850 (I1)");
+  close_sources (popover);
+
+  /* The line-up shows the same counts on the younger Ada's page, where the
+   * button above the chart counts hers. */
+  click_person (window, "I5");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (2)");
+  assert_card_counts (window, "I1", "I1: 1 source; I5: 2 sources");
+  popover = open_sources (sources_button (window));
+  g_assert_cmpstr (label_text (popover, "sources-title"), ==, "Sources for Ada Moss b. 1904 (I5)");
+  assert_sources_listed (popover, "1905 Baptism, St Mary | 1911 Census: Ada, 7, at school");
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1904 (I5)");
+  close_sources (popover);
+
+  /* Someone with no line-up and no sources. */
+  click_person (window, "I3");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  g_assert_true (gtk_widget_get_mapped (mark_button (window)));
+  popover = open_sources (sources_button (window));
+  g_assert_cmpstr (label_text (popover, "sources-title"), ==,
+                   "Sources for Robin Moss b. 1876 (I3)");
+  assert_sources_listed (popover, "");
+
+  /* Moving to another person puts the open list away. */
+  click_person (window, "I1");
+  for (int i = 0; i < 40 && gtk_widget_get_mapped (popover); i++)
+    settle ();
+  g_assert_false (gtk_widget_get_mapped (popover));
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+
+  /* The counts stay with the records when one is chosen: the card that
+   * folds away still has its count when it is opened again. */
+  press_on_card (window, "I1", "I1", "candidate-choose");
+  assert_card_counts (window, "I1", "I1: 1 source");
+  click_ruled_out_line (window, "I1");
+  assert_card_counts (window, "I1", "I1: 1 source; I5: 2 sources");
+  popover = open_sources (card_sources_button (window, "I1", "I5"));
+  attach_source (popover, "1921", "Census: Ada, 17");
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1904 (I5)");
+  close_sources (popover);
+  assert_card_counts (window, "I1", "I1: 1 source; I5: 3 sources");
+  assert_cards_shown (window, "I1",
+                      "Ada Moss, b. 1850, Record I1 [\u2713 Chosen]; "
+                      "Ada Moss, b. 1904, Record I5 [\u2717 Cannot be this person] | "
+                      REOPENED "Ada Moss b. 1904 (I5)");
+
+  /* Discarding the line-up takes the cards away, not the sources. */
+  press_in_lineup (window, "I1", "lineup-discard");
+  g_assert_null (lineup_widget (window, "I1"));
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+  close_window (window);
+  forget_lineups (FIXTURE);
+  forget_sources (FIXTURE);
+}
+
+static void
+test_source_needs_a_year_and_a_note (void)
+{
+  KaWindow *window = open_window (FIXTURE);
+
+  click_person (window, "I1");
+  GtkWidget *popover = open_sources (sources_button (window));
+  GtkEntry *year = source_entry (popover, "source-year-entry");
+  GtkEntry *note = source_entry (popover, "source-note-entry");
+
+  /* Nothing is attached without a year that is a year. What was typed
+   * stays, and the keyboard goes to what needs putting right. */
+  const char *not_years[] = { "", "c. 1851", "18511", "0" };
+  for (guint i = 0; i < G_N_ELEMENTS (not_years); i++)
+    {
+      attach_source (popover, not_years[i], CENSUS_1851);
+      g_assert_cmpstr (sources_message (popover), ==,
+                       "Give the year the source dates from as a number, such as 1851.");
+      g_assert_cmpstr (gtk_entry_get_text (year), ==, not_years[i]);
+      g_assert_cmpstr (gtk_entry_get_text (note), ==, CENSUS_1851);
+      g_assert_cmpstr (focused_widget (window), ==, "source-year-entry");
+      assert_sources_listed (popover, "");
+    }
+
+  /* Nor without a note. */
+  attach_source (popover, "1851", "   ");
+  g_assert_cmpstr (sources_message (popover), ==, "Add a note saying what the source is.");
+  g_assert_cmpstr (gtk_entry_get_text (year), ==, "1851");
+  g_assert_cmpstr (focused_widget (window), ==, "source-note-entry");
+  assert_sources_listed (popover, "");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  char *saved = saved_sources (FIXTURE);
+  g_assert_null (saved);
+
+  /* Enter after the year goes on to the note, and Enter there attaches. */
+  gtk_entry_set_text (year, " 1851 ");
+  gtk_entry_set_text (note, "");
+  gtk_widget_grab_focus (GTK_WIDGET (year));
+  g_signal_emit_by_name (year, "activate");
+  settle ();
+  g_assert_cmpstr (focused_widget (window), ==, "source-note-entry");
+  assert_sources_listed (popover, "");
+  gtk_entry_set_text (note, "  Census,   Lambeth:\tAda Moss, daughter, aged 1 ");
+  g_signal_emit_by_name (note, "activate");
+  settle ();
+  assert_sources_listed (popover, "1851 " CENSUS_1851);
+  g_assert_null (sources_message (popover));
+  g_assert_cmpstr (gtk_entry_get_text (year), ==, "");
+  g_assert_cmpstr (gtk_entry_get_text (note), ==, "");
+  g_assert_cmpstr (focused_widget (window), ==, "source-year-entry");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+
+  /* With both typed, Enter after the year attaches too. Sources are listed
+   * earliest first. */
+  gtk_entry_set_text (year, "1841");
+  gtk_entry_set_text (note, "Census: not yet born");
+  g_signal_emit_by_name (year, "activate");
+  settle ();
+  assert_sources_listed (popover, "1841 Census: not yet born | 1851 " CENSUS_1851);
+
+  /* The same source again is not a second source. */
+  attach_source (popover, "1851", CENSUS_1851);
+  g_assert_cmpstr (sources_message (popover), ==, "This record already has that source.");
+  assert_sources_listed (popover, "1841 Census: not yet born | 1851 " CENSUS_1851);
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (2)");
+
+  /* What is said does not outlive the list being put away. */
+  close_sources (popover);
+  popover = open_sources (sources_button (window));
+  g_assert_null (sources_message (popover));
+  assert_sources_listed (popover, "1841 Census: not yet born | 1851 " CENSUS_1851);
+
+  close_sources (popover);
+  close_window (window);
+  forget_sources (FIXTURE);
+}
+
+static void
+test_long_notes_and_long_lists_of_sources (void)
+{
+  const char *long_note =
+    "Census, Lambeth, Surrey, HO 107/1573 folio 212 page 14: Ada Moss, daughter, aged 1, born "
+    "Lambeth, in the household of Thomas Moss, waterman, and Hannah his wife, at 4 Fore Street "
+    "https://example.org/a-reference-with-no-space-to-wrap-at/0123456789/0123456789/0123456789";
+
+  /* The elder Ada already has fourteen sources, one of them long. */
+  GString *years = g_string_new ("1852;");
+  GString *notes = g_string_new (long_note);
+  g_string_append_c (notes, ';');
+  for (int i = 0; i < 13; i++)
+    {
+      g_string_append_printf (years, "%d;", 1861 + i);
+      g_string_append_printf (notes, "Directory for %d;", 1861 + i);
+    }
+  char *text = g_strdup_printf ("[sources-1]\nperson-id=I1\nperson-name=Ada Moss\n"
+                                "person-born=1850\nyears=%s\nnotes=%s\n", years->str, notes->str);
+  char *file = ka_sources_file (FIXTURE);
+  char *folder = g_path_get_dirname (file);
+  forget_session ();
+  forget_lineups (FIXTURE);
+  g_mkdir_with_parents (folder, 0700);
+  g_assert_true (g_file_set_contents (file, text, -1, NULL));
+  g_free (folder);
+  g_free (file);
+  g_free (text);
+  g_string_free (years, TRUE);
+  g_string_free (notes, TRUE);
+
+  KaWindow *window = ka_window_new (application);
+  gtk_widget_show (GTK_WIDGET (ka_window_get_window (window)));
+  g_assert_true (ka_window_open_path (window, FIXTURE));
+  settle ();
+  click_person (window, "I1");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (14)");
+
+  /* One more goes in among them, out of sight of where the list starts. */
+  GtkWidget *popover = open_sources (sources_button (window));
+  attach_source (popover, "1873", "Baptism of a grandchild");
+  settle ();
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (15)");
+
+  GtkWidget *list = find_named (popover, "sources-list");
+  GList *rows = gtk_container_get_children (GTK_CONTAINER (list));
+  g_assert_cmpuint (g_list_length (rows), ==, 15);
+  GtkWidget *scroller = gtk_widget_get_ancestor (list, GTK_TYPE_SCROLLED_WINDOW);
+  GdkRectangle view = place_in_window (window, scroller);
+  GdkRectangle whole = place_in_window (window, GTK_WIDGET (ka_window_get_window (window)));
+  gboolean seen_long = FALSE, seen_new = FALSE;
+
+  /* The list scrolls rather than running off the window, with the form
+   * still on show beneath it. */
+  g_assert_cmpint (view.y + view.height, <, whole.height);
+  GdkRectangle attach = place_in_window (window, find_named (popover, "source-attach"));
+  g_assert_cmpint (attach.y, >=, view.y + view.height);
+  g_assert_cmpint (attach.y + attach.height, <=, whole.height);
+
+  for (GList *l = rows; l != NULL; l = l->next)
+    {
+      GtkWidget *note = find_named (l->data, "source-note");
+      GdkRectangle row = place_in_window (window, l->data);
+      GdkRectangle label = place_in_window (window, note);
+      PangoLayout *layout = gtk_label_get_layout (GTK_LABEL (note));
+      int width, height;
+      pango_layout_get_pixel_size (layout, &width, &height);
+
+      /* Every note is whole: nothing is cut off at the side or the foot. */
+      g_assert_false (pango_layout_is_ellipsized (layout));
+      g_assert_cmpint (width, <=, label.width);
+      g_assert_cmpint (height, <=, label.height);
+      g_assert_cmpint (label.x + label.width, <=, view.x + view.width);
+      if (strcmp (gtk_label_get_text (GTK_LABEL (note)), long_note) == 0)
+        {
+          g_assert_cmpint (pango_layout_get_line_count (layout), >, 3);
+          seen_long = TRUE;
+        }
+      /* The one just attached has been scrolled into view. */
+      if (strcmp (gtk_label_get_text (GTK_LABEL (note)), "Baptism of a grandchild") == 0)
+        {
+          g_assert_cmpint (row.y, >=, view.y);
+          g_assert_cmpint (row.y + row.height, <=, view.y + view.height);
+          seen_new = TRUE;
+        }
+    }
+  g_assert_true (seen_long);
+  g_assert_true (seen_new);
+  g_list_free (rows);
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1850 (I1)");
+
+  close_sources (popover);
+  close_window (window);
+  forget_sources (FIXTURE);
+}
+
+static void
+test_removing_a_source_and_putting_it_back (void)
+{
+  KaWindow *window = open_window (FIXTURE);
+
+  click_person (window, "I1");
+  press (mark_button (window));
+  GtkWidget *popover = open_sources (card_sources_button (window, "I1", "I1"));
+  attach_source (popover, "1851", CENSUS_1851);
+  attach_source (popover, "1861", "Census: Ada, 11, scholar");
+  attach_source (popover, "1871", "Census: wife of Ellis Reed");
+  assert_card_counts (window, "I1", "I1: 3 sources; I5: No sources");
+
+  /* The cross takes one source out of the list, the counts and the file. */
+  remove_source (popover, "1861", "Census: Ada, 11, scholar");
+  assert_sources_listed (popover, "1851 " CENSUS_1851 " | 1871 Census: wife of Ellis Reed");
+  assert_card_counts (window, "I1", "I1: 2 sources; I5: No sources");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (2)");
+  char *saved = saved_sources (FIXTURE);
+  g_assert_null (strstr (saved, "1861"));
+  g_assert_nonnull (strstr (saved, "years=1851;1871;"));
+  g_free (saved);
+
+  /* It can be put straight back, where it was. */
+  g_assert_cmpstr (sources_message (popover), ==, "Removed the source from 1861.");
+  g_assert_cmpstr (focused_widget (window), ==, "sources-undo");
+  press (find_named (popover, "sources-undo"));
+  assert_sources_listed (popover, "1851 " CENSUS_1851 " | 1861 Census: Ada, 11, scholar | "
+                                  "1871 Census: wife of Ellis Reed");
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1850 (I1)");
+  assert_card_counts (window, "I1", "I1: 3 sources; I5: No sources");
+  g_assert_null (sources_message (popover));
+  g_assert_false (gtk_widget_get_mapped (find_named (popover, "sources-undo")));
+  g_assert_cmpstr (focused_widget (window), ==, "source-year-entry");
+  saved = saved_sources (FIXTURE);
+  g_assert_nonnull (strstr (saved, "years=1851;1861;1871;"));
+  g_free (saved);
+
+  /* Two removed one after the other: only the second is offered back. */
+  remove_source (popover, "1851", CENSUS_1851);
+  remove_source (popover, "1871", "Census: wife of Ellis Reed");
+  assert_sources_listed (popover, "1861 Census: Ada, 11, scholar");
+  g_assert_cmpstr (sources_message (popover), ==, "Removed the source from 1871.");
+  press (find_named (popover, "sources-undo"));
+  assert_sources_listed (popover, "1861 Census: Ada, 11, scholar | "
+                                  "1871 Census: wife of Ellis Reed");
+
+  /* Attaching another, or putting the list away, ends the offer. */
+  remove_source (popover, "1871", "Census: wife of Ellis Reed");
+  attach_source (popover, "1881", "Census: Ada Reed, widow");
+  g_assert_null (sources_message (popover));
+  g_assert_false (gtk_widget_get_mapped (find_named (popover, "sources-undo")));
+  remove_source (popover, "1881", "Census: Ada Reed, widow");
+  close_sources (popover);
+  popover = open_sources (card_sources_button (window, "I1", "I1"));
+  g_assert_null (sources_message (popover));
+  g_assert_false (gtk_widget_get_mapped (find_named (popover, "sources-undo")));
+  assert_sources_listed (popover, "1861 Census: Ada, 11, scholar");
+
+  /* With the last one gone the record has no sources and nothing is saved. */
+  remove_source (popover, "1861", "Census: Ada, 11, scholar");
+  assert_sources_listed (popover, "");
+  assert_card_counts (window, "I1", "I1: No sources; I5: No sources");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  saved = saved_sources (FIXTURE);
+  g_assert_null (saved);
+  g_assert_null (ka_window_get_notice (window));
+
+  close_sources (popover);
+  close_window (window);
+  forget_lineups (FIXTURE);
+  forget_sources (FIXTURE);
+}
+
+static void
+test_sources_are_still_there_after_relaunch (void)
+{
+  gboolean restored;
+  char *path = write_temp (TWO_MARYS);
+  KaWindow *window = open_window (path);
+
+  /* The Mary in the family is uncertain, and each Mary has her sources. */
+  click_person (window, "I2");
+  press (mark_button (window));
+  GtkWidget *popover = open_sources (card_sources_button (window, "I2", "I2"));
+  attach_source (popover, "1921", "Census: Mary Hale, wife; with Tom and Jo");
+  close_sources (popover);
+  popover = open_sources (card_sources_button (window, "I2", "I4"));
+  attach_source (popover, "1901", "Census: Mary Pike, 2, daughter of Abel");
+  attach_source (popover, "1911", "Census: Mary Pike, 12");
+  close_sources (popover);
+  assert_card_counts (window, "I2", "I2: 1 source; I4: 2 sources");
+
+  /* They come back with the tree, on the records they were attached to. */
+  window = relaunch (window, &restored);
+  g_assert_true (restored);
+  g_assert_null (ka_window_get_notice (window));
+  g_assert_cmpstr (ka_window_get_selected (window)->id, ==, "I2");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+  assert_card_counts (window, "I2", "I2: 1 source; I4: 2 sources");
+  popover = open_sources (card_sources_button (window, "I2", "I4"));
+  assert_sources_listed (popover, "1901 Census: Mary Pike, 2, daughter of Abel | "
+                                  "1911 Census: Mary Pike, 12");
+  assert_sources_attached_to (window, popover, "Mary Pike b. 1899 (I4)");
+  close_sources (popover);
+
+  /* Another program renumbers the file, the two Marys swapping IDs. Each
+   * keeps her own sources. */
+  char *swapped = g_strdup (TWO_MARYS);
+  char *first = strstr (swapped, "@I2@ INDI");
+  char *second = strstr (swapped, "@I4@ INDI");
+  g_assert_nonnull (first);
+  g_assert_nonnull (second);
+  first[2] = '4';
+  second[2] = '2';
+  for (char *p = swapped; (p = strstr (p, "WIFE @I2@")) != NULL; p++)
+    p[7] = '4';
+  for (char *p = swapped; (p = strstr (p, "CHIL @I4@")) != NULL; p++)
+    p[7] = '2';
+  g_assert_true (g_file_set_contents (path, swapped, -1, NULL));
+  g_free (swapped);
+  window = relaunch (window, &restored);
+  g_assert_true (restored);
+  g_assert_null (ka_window_get_notice (window));
+  g_assert_cmpstr (ka_window_get_selected (window)->id, ==, "I4");
+  g_assert_cmpint (ka_window_get_selected (window)->birth_year, ==, 1902);
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+  assert_card_counts (window, "I4", "I4: 1 source; I2: 2 sources");
+  popover = open_sources (sources_button (window));
+  assert_sources_listed (popover, "1921 Census: Mary Hale, wife; with Tom and Jo");
+  assert_sources_attached_to (window, popover, "Mary Pike b. 1902 (I4)");
+  close_sources (popover);
+  popover = open_sources (card_sources_button (window, "I4", "I2"));
+  assert_sources_listed (popover, "1901 Census: Mary Pike, 2, daughter of Abel | "
+                                  "1911 Census: Mary Pike, 12");
+  assert_sources_attached_to (window, popover, "Mary Pike b. 1899 (I2)");
+  close_sources (popover);
+
+  /* The other Mary is deleted from the file. Her sources cannot be shown,
+   * and the viewer says that they have been kept. */
+  g_assert_true (g_file_set_contents (
+                   path,
+                   "0 HEAD\n"
+                   "0 @I1@ INDI\n1 NAME Tom /Hale/\n1 BIRT\n2 DATE 1900\n"
+                   "0 @I4@ INDI\n1 NAME Mary /Pike/\n1 BIRT\n2 DATE 1902\n"
+                   "0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I4@\n"
+                   "0 TRLR\n", -1, NULL));
+  window = relaunch (window, &restored);
+  g_assert_true (restored);
+  g_assert_cmpstr (ka_window_get_notice (window), ==,
+                   "2 saved sources are attached to records that could not be found in this "
+                   "tree. They have been kept, but are not shown.");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+  click_person (window, "I1");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  char *saved = saved_sources (path);
+  g_assert_nonnull (strstr (saved, "Census: Mary Pike, 12"));
+  g_free (saved);
+
+  /* Another tree has sources of its own: these are not attached to the
+   * records that happen to have the same IDs there. */
+  g_assert_true (ka_window_open_path (window, FIXTURE));
+  settle ();
+  g_assert_null (ka_window_get_notice (window));
+  click_person (window, "I4");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  popover = open_sources (sources_button (window));
+  g_assert_cmpstr (label_text (popover, "sources-title"), ==,
+                   "Sources for Clara Lane b. 1880 (I4)");
+  assert_sources_listed (popover, "");
+  close_sources (popover);
+  close_window (window);
+
+  forget_lineups (path);
+  forget_sources (path);
+  forget_lineups (FIXTURE);
+  forget_sources (FIXTURE);
+  g_remove (path);
+  g_free (path);
+}
+
+static void
+test_source_that_cannot_be_saved (void)
+{
+  KaWindow *window = open_window (FIXTURE);
+  char *file = ka_sources_file (FIXTURE);
+  char *folder = g_path_get_dirname (file);
+  char *parent = g_path_get_dirname (folder);
+
+  /* Something else is where the folder of sources should be. */
+  g_rmdir (folder);
+  g_mkdir_with_parents (parent, 0700);
+  g_assert_true (g_file_set_contents (folder, "in the way", -1, NULL));
+
+  click_person (window, "I1");
+  GtkWidget *popover = open_sources (sources_button (window));
+  attach_source (popover, "1851", CENSUS_1851);
+  g_assert_nonnull (ka_window_get_notice (window));
+  g_assert_true (g_str_has_prefix (ka_window_get_notice (window),
+                                   "This change could not be saved, so it will be gone the "
+                                   "next time the tree is opened."));
+  /* It is still made for now. */
+  assert_sources_listed (popover, "1851 " CENSUS_1851);
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+
+  g_remove (folder);
+  close_sources (popover);
+  close_window (window);
+  g_free (parent);
+  g_free (folder);
+  g_free (file);
+}
+
+/* ---- sources of a line-up ---------------------------------------------- */
+
+/* The button of a line-up that adds a source to the line-up itself. */
+static GtkWidget *
+lineup_sources_button (KaWindow *window, const char *place_id)
+{
+  GtkWidget *button = find_named (lineup_widget (window, place_id), "lineup-sources");
+  g_assert_nonnull (button);
+  return button;
+}
+
+static void
+append_fit (GtkWidget *label, gpointer user_data)
+{
+  GString *out = user_data;
+  g_assert_cmpstr (gtk_widget_get_name (label), ==, "candidate-fit");
+  g_assert_true (gtk_widget_get_mapped (label));
+  g_assert_false (pango_layout_is_ellipsized (gtk_label_get_layout (GTK_LABEL (label))));
+  g_string_append_printf (out, "%s%s", out->len > 0 ? " | " : "",
+                          gtk_label_get_text (GTK_LABEL (label)));
+}
+
+/* The marks on one card that is on show, top to bottom, which have to be on
+ * the card, whole, above its buttons. "" when the card has none. */
+static char *
+fits_on_card (KaWindow *window, const char *place_id, const char *id)
+{
+  GtkWidget *card = card_widget (window, place_id, id);
+  g_assert_nonnull (card);
+  g_assert_true (gtk_widget_get_mapped (card));
+  GtkWidget *fits = find_named (card, "candidate-fits");
+  GString *out = g_string_new (NULL);
+  g_assert_nonnull (fits);
+  gtk_container_foreach (GTK_CONTAINER (fits), append_fit, out);
+  g_assert_true (gtk_widget_get_mapped (fits) == (out->len > 0));
+
+  if (out->len > 0)
+    {
+      GdkRectangle box = place_in_window (window, card);
+      GdkRectangle marks = place_in_window (window, fits);
+      GdkRectangle status = place_in_window (window, find_named (card, "candidate-status"));
+      GdkRectangle relatives = place_in_window (window, find_named (card, "candidate-relatives"));
+      g_assert_cmpint (marks.x, >=, box.x);
+      g_assert_cmpint (marks.x + marks.width, <=, box.x + box.width);
+      g_assert_cmpint (marks.y, >=, status.y + status.height);
+      g_assert_cmpint (marks.y + marks.height, <=, relatives.y);
+    }
+  return g_string_free (out, FALSE);
+}
+
+static void
+assert_fits_on_card (KaWindow *window, const char *place_id, const char *id,
+                     const char *expected)
+{
+  char *actual = fits_on_card (window, place_id, id);
+  g_assert_cmpstr (actual, ==, expected);
+  g_free (actual);
+}
+
+/* The whole of a line-up is on show above the chart: nothing of it has been
+ * pushed out of sight by the marks on its cards. */
+static void
+assert_lineup_is_whole (KaWindow *window, const char *place_id)
+{
+  GtkWidget *lineup = lineup_widget (window, place_id);
+  g_assert_nonnull (lineup);
+  GtkWidget *scroller = gtk_widget_get_ancestor (lineup, GTK_TYPE_SCROLLED_WINDOW);
+  for (int i = 0; i < 40; i++)
+    {
+      GdkRectangle view = place_in_window (window, scroller);
+      GdkRectangle box = place_in_window (window, lineup);
+      if (box.y >= view.y && box.y + box.height <= view.y + view.height)
+        break;
+      settle ();
+    }
+  GdkRectangle view = place_in_window (window, scroller);
+  GdkRectangle box = place_in_window (window, lineup);
+  GdkRectangle discard = place_in_window (window, find_named (lineup, "lineup-discard"));
+  g_assert_cmpint (box.y, >=, view.y);
+  g_assert_cmpint (box.y + box.height, <=, view.y + view.height);
+  g_assert_cmpint (discard.y + discard.height, <=, view.y + view.height);
+}
+
+static char *
+saved_lineups (const char *path)
+{
+  char *file = ka_lineups_file (path);
+  char *saved = NULL;
+  g_file_get_contents (file, &saved, NULL, NULL);
+  g_free (file);
+  return saved;
+}
+
+#define IN_LINEUP "In this line-up, not attached to a record"
+
+/* Every source listed in an open popover says this about where it sits. */
+static void
+assert_sources_sit (GtkWidget *popover, const char *expected)
+{
+  GtkWidget *list = find_named (popover, "sources-list");
+  GList *rows = gtk_container_get_children (GTK_CONTAINER (list));
+  guint n = 0;
+  for (GList *l = rows; l != NULL; l = l->next)
+    if (gtk_widget_get_visible (l->data))
+      {
+        g_assert_cmpstr (label_text (l->data, "source-record"), ==, expected);
+        n++;
+      }
+  g_assert_cmpuint (n, >, 0);
+  g_list_free (rows);
+}
+
+static void
+test_lineup_source_marks_both_cards (void)
+{
+  gboolean restored;
+  KaWindow *window = open_window (FIXTURE);
+
+  /* The elder Ada is uncertain and nothing is chosen. No card has a mark,
+   * and the line-up offers to add a source. */
+  click_person (window, "I1");
+  press (mark_button (window));
+  assert_cards_shown (window, "I1", BOTH_ADAS);
+  assert_fits_on_card (window, "I1", "I1", "");
+  assert_fits_on_card (window, "I1", "I5", "");
+  g_assert_cmpstr (count_on (lineup_sources_button (window, "I1")), ==, "Add a Source\u2026");
+
+  /* The 1851 census is added from the line-up, not to either Ada. */
+  GtkWidget *popover = open_sources (lineup_sources_button (window, "I1"));
+  g_assert_cmpstr (label_text (popover, "sources-title"), ==,
+                   "Sources about the person the tree calls Ada Moss b. 1850 (I1)");
+  assert_sources_listed (popover, "");
+  g_assert_cmpstr (focused_widget (window), ==, "source-year-entry");
+  attach_source (popover, "1851", CENSUS_1851);
+  assert_sources_listed (popover, "1851 " CENSUS_1851);
+  assert_sources_sit (popover, IN_LINEUP);
+  g_assert_null (sources_message (popover));
+  g_assert_null (ka_window_get_notice (window));
+
+  /* Both cards are marked straight away, under the open list: the year fits
+   * the Ada born in 1850 and not the Ada born in 1904. */
+  assert_fits_on_card (window, "I1", "I1", "\u2713 1851 fits: born 1850");
+  assert_fits_on_card (window, "I1", "I5", "\u2717 1851 does not fit: born 1904");
+  g_assert_true (gtk_widget_get_mapped (popover));
+
+  /* It is not attached to a record: nobody's count has changed, the line-up
+   * is as undecided as it was, and it is saved with the line-up. */
+  assert_card_counts (window, "I1", "I1: No sources; I5: No sources");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  assert_cards_shown (window, "I1", BOTH_ADAS);
+  g_assert_cmpint (ka_window_get_selected (window)->standing, ==, KA_STANDING_UNCERTAIN);
+  char *saved = saved_lineups (FIXTURE);
+  g_assert_nonnull (strstr (saved, "chosen=0\n"));
+  g_assert_nonnull (strstr (saved, "source-years=1851;\nsource-notes=" CENSUS_1851 ";\n"));
+  g_free (saved);
+  saved = saved_sources (FIXTURE);
+  g_assert_null (saved);
+
+  /* Each source added is a mark on every card, earliest first: one from
+   * before either birth, and one from after both. */
+  attach_source (popover, "1911", "Census: Ada, 7");
+  attach_source (popover, "1841", "Census: no Ada in the household");
+  assert_sources_listed (popover, "1841 Census: no Ada in the household | 1851 " CENSUS_1851
+                                  " | 1911 Census: Ada, 7");
+  assert_fits_on_card (window, "I1", "I1",
+                       "\u2717 1841 does not fit: born 1850 | \u2713 1851 fits: born 1850 | "
+                       "\u2713 1911 fits: born 1850");
+  assert_fits_on_card (window, "I1", "I5",
+                       "\u2717 1841 does not fit: born 1904 | "
+                       "\u2717 1851 does not fit: born 1904 | \u2713 1911 fits: born 1904");
+
+  /* The same source is not added twice, and one without a year is not added. */
+  attach_source (popover, "1851", CENSUS_1851);
+  g_assert_cmpstr (sources_message (popover), ==, "This line-up already has that source.");
+  attach_source (popover, "about 1851", "Census");
+  g_assert_cmpstr (sources_message (popover), ==,
+                   "Give the year the source dates from as a number, such as 1851.");
+  assert_fits_on_card (window, "I1", "I5",
+                       "\u2717 1841 does not fit: born 1904 | "
+                       "\u2717 1851 does not fit: born 1904 | \u2713 1911 fits: born 1904");
+
+  /* Removing one takes its mark off both cards, and Undo puts it back. */
+  remove_source (popover, "1841", "Census: no Ada in the household");
+  remove_source (popover, "1911", "Census: Ada, 7");
+  assert_fits_on_card (window, "I1", "I1", "\u2713 1851 fits: born 1850");
+  assert_fits_on_card (window, "I1", "I5", "\u2717 1851 does not fit: born 1904");
+  g_assert_cmpstr (sources_message (popover), ==, "Removed the source from 1911.");
+  press (find_named (popover, "sources-undo"));
+  assert_sources_listed (popover, "1851 " CENSUS_1851 " | 1911 Census: Ada, 7");
+  assert_sources_sit (popover, IN_LINEUP);
+  assert_fits_on_card (window, "I1", "I5",
+                       "\u2717 1851 does not fit: born 1904 | \u2713 1911 fits: born 1904");
+  remove_source (popover, "1911", "Census: Ada, 7");
+  close_sources (popover);
+
+  /* With the list put away the cards are side by side, marks and all, and
+   * the line-up is whole above the chart. A mark says what its source is. */
+  assert_fits_on_card (window, "I1", "I1", "\u2713 1851 fits: born 1850");
+  assert_fits_on_card (window, "I1", "I5", "\u2717 1851 does not fit: born 1904");
+  assert_side_by_side (window, card_widget (window, "I1", "I1"), card_widget (window, "I1", "I5"));
+  assert_lineup_is_whole (window, "I1");
+  char *tip = gtk_widget_get_tooltip_text (
+    find_named (card_widget (window, "I1", "I5"), "candidate-fit"));
+  g_assert_cmpstr (tip, ==, "1851 \u00b7 " CENSUS_1851);
+  g_free (tip);
+
+  /* The marks are on the younger Ada's page too, and after a relaunch. */
+  click_person (window, "I5");
+  assert_fits_on_card (window, "I1", "I1", "\u2713 1851 fits: born 1850");
+  assert_fits_on_card (window, "I1", "I5", "\u2717 1851 does not fit: born 1904");
+  click_person (window, "I1");
+  window = relaunch (window, &restored);
+  g_assert_true (restored);
+  assert_cards_shown (window, "I1", BOTH_ADAS);
+  assert_fits_on_card (window, "I1", "I1", "\u2713 1851 fits: born 1850");
+  assert_fits_on_card (window, "I1", "I5", "\u2717 1851 does not fit: born 1904");
+  popover = open_sources (lineup_sources_button (window, "I1"));
+  assert_sources_listed (popover, "1851 " CENSUS_1851);
+  close_sources (popover);
+
+  /* A source attached to a record is counted on its card and is not one of
+   * the line-up's: it marks nothing. */
+  popover = open_sources (card_sources_button (window, "I1", "I5"));
+  attach_source (popover, "1911", "Census: Ada, 7");
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1904 (I5)");
+  close_sources (popover);
+  assert_card_counts (window, "I1", "I1: No sources; I5: 1 source");
+  assert_fits_on_card (window, "I1", "I5", "\u2717 1851 does not fit: born 1904");
+
+  /* Once the elder is chosen her card keeps its mark, and the census has
+   * gone with her: it is one of her sources now. The younger's mark is
+   * folded away with her card, and still there when the card is opened
+   * again, with the whole line-up on show. */
+  press_on_card (window, "I1", "I1", "candidate-choose");
+  assert_cards_shown (window, "I1",
+                      "Ada Moss, b. 1850, Record I1 [\u2713 Chosen] | "
+                      FOLDED "Ada Moss b. 1904 (I5)");
+  assert_fits_on_card (window, "I1", "I1", "\u2713 1851 fits: born 1850");
+  assert_card_counts (window, "I1", "I1: 1 source");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+  click_ruled_out_line (window, "I1");
+  assert_fits_on_card (window, "I1", "I5", "\u2717 1851 does not fit: born 1904");
+  assert_lineup_is_whole (window, "I1");
+  popover = open_sources (lineup_sources_button (window, "I1"));
+  attach_source (popover, "1861", "Census: Ada, 11, scholar");
+  close_sources (popover);
+  assert_fits_on_card (window, "I1", "I1",
+                       "\u2713 1851 fits: born 1850 | \u2713 1861 fits: born 1850");
+  assert_lineup_is_whole (window, "I1");
+  press_in_lineup (window, "I1", "lineup-undo");
+  assert_cards_shown (window, "I1", BOTH_ADAS);
+  assert_fits_on_card (window, "I1", "I5",
+                       "\u2717 1851 does not fit: born 1904 | "
+                       "\u2717 1861 does not fit: born 1904");
+  assert_card_counts (window, "I1", "I1: No sources; I5: 1 source");
+
+  /* Discarding the line-up does not throw its sources away. They were about
+   * the person the tree calls Ada Moss b. 1850, and are now attached to her
+   * own record; the younger Ada's are as they were. */
+  press_in_lineup (window, "I1", "lineup-discard");
+  g_assert_null (lineup_widget (window, "I1"));
+  g_assert_null (ka_window_get_notice (window));
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (2)");
+  popover = open_sources (sources_button (window));
+  assert_sources_listed (popover, "1851 " CENSUS_1851 " | 1861 Census: Ada, 11, scholar");
+  assert_sources_attached_to (window, popover, "Ada Moss b. 1850 (I1)");
+  close_sources (popover);
+  click_person (window, "I5");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (1)");
+  saved = saved_lineups (FIXTURE);
+  g_assert_null (saved);
+
+  /* A new line-up starts with no sources of its own. */
+  click_person (window, "I1");
+  press (mark_button (window));
+  assert_fits_on_card (window, "I1", "I1", "");
+  assert_card_counts (window, "I1", "I1: 2 sources; I5: 1 source");
+  close_window (window);
+  forget_lineups (FIXTURE);
+  forget_sources (FIXTURE);
+}
+
+static void
+test_lineup_source_against_loose_births (void)
+{
+  gboolean restored;
+  /* Five people called Kit Moss: born in 1850, before 1850, about 1850,
+   * after 1850, and with no birth recorded. */
+  char *path = write_temp (
+    "0 HEAD\n"
+    "0 @I1@ INDI\n1 NAME Kit /Moss/\n1 BIRT\n2 DATE 4 JUN 1850\n"
+    "0 @I2@ INDI\n1 NAME Kit /Moss/\n1 BIRT\n2 DATE BEF 1850\n"
+    "0 @I3@ INDI\n1 NAME Kit /Moss/\n1 BIRT\n2 DATE ABT 1850\n"
+    "0 @I4@ INDI\n1 NAME Kit /Moss/\n1 BIRT\n2 DATE AFT 1850\n"
+    "0 @I5@ INDI\n1 NAME Kit /Moss/\n"
+    "0 TRLR\n");
+  KaWindow *window = open_window (path);
+
+  click_person (window, "I1");
+  press (mark_button (window));
+  GtkWidget *popover = open_sources (lineup_sources_button (window, "I1"));
+  attach_source (popover, "1845", "Baptism of Kit Moss");
+  attach_source (popover, "1850", "Baptism of Christopher Moss");
+  close_sources (popover);
+
+  /* A birth that is only known loosely is not marked as a misfit when it
+   * may not be one, and a card with no birth year says there is nothing to
+   * check. Each mark gives the birth as the card does. */
+  assert_fits_on_card (window, "I1", "I1",
+                       "\u2717 1845 does not fit: born 1850 | \u2713 1850 fits: born 1850");
+  assert_fits_on_card (window, "I1", "I2",
+                       "? 1845 may fit: born before 1850 | \u2713 1850 fits: born before 1850");
+  assert_fits_on_card (window, "I1", "I3",
+                       "\u2717 1845 does not fit: born c. 1850 | \u2713 1850 fits: born c. 1850");
+  assert_fits_on_card (window, "I1", "I4",
+                       "\u2717 1845 does not fit: born after 1850 | "
+                       "? 1850 may fit: born after 1850");
+  assert_fits_on_card (window, "I1", "I5",
+                       "? 1845 cannot be checked: no birth year | "
+                       "? 1850 cannot be checked: no birth year");
+  g_assert_cmpstr (label_text (card_widget (window, "I1", "I2"), "candidate-year"), ==,
+                   "b. before 1850");
+
+  /* A record that has since left the file is judged by the birth it had. */
+  g_assert_true (g_file_set_contents (
+                   path,
+                   "0 HEAD\n"
+                   "0 @I1@ INDI\n1 NAME Kit /Moss/\n1 BIRT\n2 DATE 4 JUN 1850\n"
+                   "0 @I2@ INDI\n1 NAME Kit /Moss/\n1 BIRT\n2 DATE BEF 1850\n"
+                   "0 TRLR\n", -1, NULL));
+  window = relaunch (window, &restored);
+  g_assert_true (restored);
+  assert_fits_on_card (window, "I1", "I2",
+                       "? 1845 may fit: born before 1850 | \u2713 1850 fits: born before 1850");
+  GtkWidget *gone = card_widget (window, "I1", "I4");
+  g_assert_cmpstr (label_text (gone, "candidate-status"), ==, "No longer in this tree");
+  GtkWidget *marks = find_named (gone, "candidate-fits");
+  GString *out = g_string_new (NULL);
+  gtk_container_foreach (GTK_CONTAINER (marks), append_fit, out);
+  g_assert_cmpstr (out->str, ==,
+                   "\u2717 1845 does not fit: born after 1850 | ? 1850 may fit: born after 1850");
+  g_string_free (out, TRUE);
+
+  close_window (window);
+  forget_lineups (path);
+  forget_sources (path);
+  g_remove (path);
+  g_free (path);
+}
+
+/* Where each source listed in an open popover says it sits, top to bottom. */
+static void
+assert_sources_sit_each (GtkWidget *popover, const char *expected)
+{
+  GtkWidget *list = find_named (popover, "sources-list");
+  GList *rows = gtk_container_get_children (GTK_CONTAINER (list));
+  GString *out = g_string_new (NULL);
+  for (GList *l = rows; l != NULL; l = l->next)
+    if (gtk_widget_get_visible (l->data))
+      g_string_append_printf (out, "%s%s", out->len > 0 ? " | " : "",
+                              label_text (l->data, "source-record"));
+  g_assert_cmpstr (out->str, ==, expected);
+  g_string_free (out, TRUE);
+  g_list_free (rows);
+}
+
+#define OLDER_MARY "Mary Pike b. 1899 (I4)"
+#define MARYS_OWN "1901 Census: Mary Pike, 2, daughter of Abel"
+#define MARYS_ADDED "1900 Baptism of Mary Pike | 1921 Census: Mary Hale, wife of Tom"
+#define MARYS_FOLLOWED \
+  "1900 Baptism of Mary Pike | " MARYS_OWN " | 1921 Census: Mary Hale, wife of Tom"
+#define FROM_LINEUP " \u00b7 from the line-up"
+
+static void
+test_lineup_sources_follow_the_accepted_record (void)
+{
+  gboolean restored;
+  char *path = write_temp (TWO_MARYS);
+  KaWindow *window = open_window (path);
+
+  /* The Mary in the family is uncertain. The other Mary has a source of her
+   * own, and two are added to the line-up while it is undecided. */
+  click_person (window, "I2");
+  press (mark_button (window));
+  GtkWidget *popover = open_sources (card_sources_button (window, "I2", "I4"));
+  attach_source (popover, "1901", "Census: Mary Pike, 2, daughter of Abel");
+  close_sources (popover);
+  popover = open_sources (lineup_sources_button (window, "I2"));
+  attach_source (popover, "1921", "Census: Mary Hale, wife of Tom");
+  attach_source (popover, "1900", "Baptism of Mary Pike");
+  assert_sources_sit_each (popover, IN_LINEUP " | " IN_LINEUP);
+  close_sources (popover);
+  assert_fits_on_card (window, "I2", "I2",
+                       "\u2717 1900 does not fit: born 1902 | \u2713 1921 fits: born 1902");
+  assert_fits_on_card (window, "I2", "I4",
+                       "\u2713 1900 fits: born 1899 | \u2713 1921 fits: born 1899");
+
+  /* Until a record is accepted they are on nobody's record. */
+  assert_card_counts (window, "I2", "I2: No sources; I4: 1 source");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+
+  /* The other Mary is accepted. The sources added in the line-up have
+   * followed her onto her record: her card and her page count them, */
+  press_on_card (window, "I2", "I4", "candidate-choose");
+  g_assert_cmpstr (ka_window_get_selected (window)->id, ==, "I4");
+  assert_cards_shown (window, "I2",
+                      "Mary Pike, b. 1899, Record I4 [\u2713 Chosen] | "
+                      FOLDED "Mary Pike b. 1902 (I2)");
+  assert_card_counts (window, "I2", "I4: 3 sources");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (3)");
+  g_assert_null (ka_window_get_notice (window));
+
+  /* and her list has them with her own, each saying it is attached to her
+   * and which of them came from the line-up. */
+  popover = open_sources (sources_button (window));
+  g_assert_cmpstr (label_text (popover, "sources-title"), ==, "Sources for " OLDER_MARY);
+  assert_sources_listed (popover, MARYS_FOLLOWED);
+  assert_sources_sit_each (popover,
+                           "Attached to " OLDER_MARY FROM_LINEUP " | Attached to " OLDER_MARY
+                           " | Attached to " OLDER_MARY FROM_LINEUP);
+  close_sources (popover);
+  popover = open_sources (card_sources_button (window, "I2", "I4"));
+  assert_sources_listed (popover, MARYS_FOLLOWED);
+  close_sources (popover);
+
+  /* The line-up still lists them, as attached to the record chosen, and the
+   * cards keep their marks. The Mary who was ruled out gained nothing. */
+  popover = open_sources (lineup_sources_button (window, "I2"));
+  assert_sources_listed (popover, MARYS_ADDED);
+  assert_sources_sit_each (popover,
+                           "Attached to " OLDER_MARY ", the record chosen | "
+                           "Attached to " OLDER_MARY ", the record chosen");
+  close_sources (popover);
+  assert_fits_on_card (window, "I2", "I4",
+                       "\u2713 1900 fits: born 1899 | \u2713 1921 fits: born 1899");
+  click_ruled_out_line (window, "I2");
+  assert_card_counts (window, "I2", "I2: No sources; I4: 3 sources");
+  assert_fits_on_card (window, "I2", "I2",
+                       "\u2717 1900 does not fit: born 1902 | \u2713 1921 fits: born 1902");
+  assert_lineup_is_whole (window, "I2");
+
+  /* One added to the line-up now goes straight onto the record kept. */
+  popover = open_sources (lineup_sources_button (window, "I2"));
+  attach_source (popover, "1911", "Census: Mary Pike, 12");
+  assert_card_counts (window, "I2", "I2: No sources; I4: 4 sources");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (4)");
+  remove_source (popover, "1911", "Census: Mary Pike, 12");
+  assert_card_counts (window, "I2", "I2: No sources; I4: 3 sources");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (3)");
+  close_sources (popover);
+
+  /* On her record, one that came from the line-up can be removed like any
+   * other: it goes from the line-up and the cards as well. Undo puts it
+   * back where it was. */
+  popover = open_sources (sources_button (window));
+  remove_source (popover, "1900", "Baptism of Mary Pike");
+  assert_sources_listed (popover, MARYS_OWN " | 1921 Census: Mary Hale, wife of Tom");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (2)");
+  assert_card_counts (window, "I2", "I2: No sources; I4: 2 sources");
+  assert_fits_on_card (window, "I2", "I2", "\u2713 1921 fits: born 1902");
+  char *saved = saved_lineups (path);
+  g_assert_nonnull (strstr (saved, "source-years=1921;\n"));
+  g_free (saved);
+  press (find_named (popover, "sources-undo"));
+  assert_sources_listed (popover, MARYS_FOLLOWED);
+  assert_sources_sit_each (popover,
+                           "Attached to " OLDER_MARY FROM_LINEUP " | Attached to " OLDER_MARY
+                           " | Attached to " OLDER_MARY FROM_LINEUP);
+  assert_fits_on_card (window, "I2", "I2",
+                       "\u2717 1900 does not fit: born 1902 | \u2713 1921 fits: born 1902");
+  assert_card_counts (window, "I2", "I2: No sources; I4: 3 sources");
+
+  /* She cannot be given one of them a second time. */
+  attach_source (popover, "1921", "Census: Mary Hale, wife of Tom");
+  g_assert_cmpstr (sources_message (popover), ==, "This record already has that source.");
+  assert_sources_listed (popover, MARYS_FOLLOWED);
+  close_sources (popover);
+
+  /* They are saved with the line-up, whose choice they follow; only her own
+   * source is saved as hers. */
+  saved = saved_lineups (path);
+  g_assert_nonnull (strstr (saved, "chosen=2\n"));
+  g_assert_nonnull (strstr (saved, "source-years=1900;1921;\n"));
+  g_free (saved);
+  saved = saved_sources (path);
+  g_assert_nonnull (strstr (saved, "years=1901;\n"));
+  g_assert_null (strstr (saved, "1921"));
+  g_free (saved);
+
+  /* The choice is switched to the first Mary: they follow to her, and the
+   * view with them. */
+  press_on_card (window, "I2", "I2", "candidate-choose");
+  g_assert_cmpstr (ka_window_get_selected (window)->id, ==, "I2");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (2)");
+  click_ruled_out_line (window, "I2");
+  assert_card_counts (window, "I2", "I2: 2 sources; I4: 1 source");
+  popover = open_sources (card_sources_button (window, "I2", "I4"));
+  assert_sources_listed (popover, MARYS_OWN);
+  assert_sources_attached_to (window, popover, OLDER_MARY);
+  close_sources (popover);
+
+  /* The choice is undone: they are the line-up's alone again, and still
+   * mark the cards. */
+  press_in_lineup (window, "I2", "lineup-undo");
+  assert_card_counts (window, "I2", "I2: No sources; I4: 1 source");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  popover = open_sources (lineup_sources_button (window, "I2"));
+  assert_sources_sit_each (popover, IN_LINEUP " | " IN_LINEUP);
+  close_sources (popover);
+  assert_fits_on_card (window, "I2", "I4",
+                       "\u2713 1900 fits: born 1899 | \u2713 1921 fits: born 1899");
+
+  /* Accepted again, they are still with her after a relaunch. */
+  press_on_card (window, "I2", "I4", "candidate-choose");
+  window = relaunch (window, &restored);
+  g_assert_true (restored);
+  g_assert_cmpstr (ka_window_get_selected (window)->id, ==, "I4");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (3)");
+  assert_card_counts (window, "I2", "I4: 3 sources");
+
+  /* Discarding the line-up leaves them on the record that was kept,
+   * attached to it like her own; the other Mary has none. */
+  press_in_lineup (window, "I2", "lineup-discard");
+  g_assert_null (lineup_widget (window, "I2"));
+  g_assert_null (ka_window_get_notice (window));
+  click_person (window, "I4");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (3)");
+  popover = open_sources (sources_button (window));
+  assert_sources_listed (popover, MARYS_FOLLOWED);
+  assert_sources_attached_to (window, popover, OLDER_MARY);
+  close_sources (popover);
+  click_person (window, "I2");
+  g_assert_cmpstr (count_on (sources_button (window)), ==, "Sources (0)");
+  saved = saved_sources (path);
+  g_assert_nonnull (strstr (saved, "years=1900;1901;1921;\n"));
+  g_free (saved);
+  saved = saved_lineups (path);
+  g_assert_null (saved);
+
+  close_window (window);
+  forget_lineups (path);
+  forget_sources (path);
+  g_remove (path);
+  g_free (path);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -2026,7 +3301,7 @@ main (int argc, char **argv)
   char *state = g_dir_make_tmp ("kinship-atlas-test-XXXXXX", NULL);
   g_assert_nonnull (state);
   g_setenv ("XDG_STATE_HOME", state, TRUE);
-  /* And their line-ups, which are kept with the user's data. */
+  /* And their line-ups and sources, which are kept with the user's data. */
   char *data = g_build_filename (state, "data", NULL);
   g_setenv ("XDG_DATA_HOME", data, TRUE);
 
@@ -2070,19 +3345,34 @@ main (int argc, char **argv)
   g_test_add_func ("/lineup/add-and-remove", test_adding_and_removing_records);
   g_test_add_func ("/lineup/cannot-be-saved", test_choice_that_cannot_be_saved);
 
+  g_test_add_func ("/source/counts-on-the-cards", test_source_counts_on_the_cards);
+  g_test_add_func ("/source/year-and-note", test_source_needs_a_year_and_a_note);
+  g_test_add_func ("/source/long-notes-and-lists", test_long_notes_and_long_lists_of_sources);
+  g_test_add_func ("/source/remove-and-undo", test_removing_a_source_and_putting_it_back);
+  g_test_add_func ("/source/relaunch", test_sources_are_still_there_after_relaunch);
+  g_test_add_func ("/source/cannot-be-saved", test_source_that_cannot_be_saved);
+  g_test_add_func ("/source/lineup-marks-both-cards", test_lineup_source_marks_both_cards);
+  g_test_add_func ("/source/lineup-loose-births", test_lineup_source_against_loose_births);
+  g_test_add_func ("/source/lineup-follow-accepted",
+                   test_lineup_sources_follow_the_accepted_record);
+
   int status = g_test_run ();
   g_object_unref (application);
 
   forget_session ();
   forget_lineups (FIXTURE);
+  forget_sources (FIXTURE);
   char *folder = g_build_filename (state, "kinship-atlas", NULL);
   char *data_folder = g_build_filename (data, "kinship-atlas", NULL);
   char *lineups_folder = g_build_filename (data_folder, "lineups", NULL);
+  char *sources_folder = g_build_filename (data_folder, "sources", NULL);
   g_rmdir (lineups_folder);
+  g_rmdir (sources_folder);
   g_rmdir (data_folder);
   g_rmdir (data);
   g_rmdir (folder);
   g_rmdir (state);
+  g_free (sources_folder);
   g_free (lineups_folder);
   g_free (data_folder);
   g_free (data);

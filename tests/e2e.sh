@@ -1,8 +1,9 @@
 #!/bin/bash
 # End-to-end check with real keyboard and mouse input: start the viewer on a
 # private X display, open the example tree through the file dialog, find the
-# two Adas with the search box and select each of them, then mark one as
-# uncertain, choose between the two, and come back to the choice.
+# two Adas with the search box and select each of them, attach a source to
+# one, then mark her as uncertain, choose between the two, come back to the
+# choice, and add a source to the undecided line-up itself.
 #
 # Every wait has a deadline, and the viewer and the display are closed on exit
 # whatever happens.
@@ -208,6 +209,30 @@ done
 start_viewer 'Ada Moss (b. 1850) - family.ged - Kinship Atlas'
 echo "ok - reopened on Ada Moss (b. 1850) after being killed"
 
+# Sources are saved with the viewer's own data, one file per tree.
+source_has() {
+  grep -qx "$1" "$work"/data/kinship-atlas/sources/family.ged-*.ini
+}
+
+expect_source() {
+  wait_for "the saved sources to have the line \"$1\"" source_has "$1"
+  echo "ok - saved $1"
+}
+
+# Attach the 1851 census to the elder Ada from the keyboard. Alt+S opens her
+# sources with the keyboard on the year; Enter moves on to the note, and
+# Enter there attaches the source. Escape puts the list away.
+xdotool key alt+s
+sleep 0.7
+xdotool type --delay 20 "1851"
+xdotool key Return
+xdotool type --delay 10 "Census: Ada Moss, daughter, aged 1"
+xdotool key Return
+expect_source 'years=1851;'
+expect_source 'notes=Census: Ada Moss, daughter, aged 1;'
+xdotool key Escape
+sleep 0.5
+
 # Line-ups are saved with the viewer's own data, one file per tree.
 lineup_has() {
   grep -qx "$1" "$work"/data/kinship-atlas/lineups/family.ged-*.ini
@@ -253,6 +278,26 @@ title_is "Ada Moss (b. 1850) - family.ged - Kinship Atlas" ||
   fail "the younger Ada's card did not reopen with her relatives, or doing so changed who is shown"
 lineup_has 'chosen=1' || fail "looking at the younger Ada's relatives changed the choice"
 echo "ok - the younger Ada's card reopened and showed her relatives without changing the choice"
+
+# Each card counts its record's sources: "1 source" on the elder's, "No
+# sources" on the younger's. A click on the younger's count opens her sources
+# over the card, where the 1911 census is attached to her without opening her
+# or changing the choice.
+xdotool mousemove --window "$main" 650 266 click 1
+sleep 0.7
+xdotool type --delay 20 "1911"
+xdotool key Tab
+xdotool type --delay 10 "Census: Ada, 7"
+xdotool key Return
+expect_source 'years=1911;'
+expect_source 'notes=Census: Ada, 7;'
+expect_source 'years=1851;'
+xdotool key Escape
+sleep 0.5
+title_is "Ada Moss (b. 1850) - family.ged - Kinship Atlas" ||
+  fail "attaching a source from the younger Ada's card changed who is shown"
+lineup_has 'chosen=1' || fail "attaching a source from the younger Ada's card changed the choice"
+echo "ok - a source was attached to the younger Ada from her card"
 quit_viewer
 
 # The choice is still there after quitting. "Undo Choice" (Alt+U) is only
@@ -279,12 +324,47 @@ start_viewer 'Ada Moss (b. 1850) - family.ged - Kinship Atlas'
 xdotool key alt+u
 expect_title "Ada Moss (b. 1850 · uncertain) - family.ged - Kinship Atlas"
 
+# The line-up is undecided again. Alt+E adds a source to the line-up itself,
+# for the cards to be checked against, rather than to either Ada: it is
+# saved with the line-up, and nothing is chosen by it.
+sleep 0.5
+xdotool key alt+e
+sleep 0.7
+xdotool type --delay 20 "1861"
+xdotool key Return
+xdotool type --delay 10 "Census: Ada, 11"
+xdotool key Return
+expect_saved 'source-years=1861;'
+expect_saved 'source-notes=Census: Ada, 11;'
+expect_saved 'chosen=0'
+source_has 'years=1851;1861;' && fail "a source added to the line-up was attached to a record"
+xdotool key Escape
+sleep 0.5
+title_is "Ada Moss (b. 1850 · uncertain) - family.ged - Kinship Atlas" ||
+  fail "adding a source to the line-up changed who is shown"
+
+# Accepting the elder Ada with Alt+C takes that source with her. It stays
+# saved with the line-up, whose choice it follows, until the line-up goes.
+sleep 0.5
+xdotool key alt+c
+expect_title "Ada Moss (b. 1850) - family.ged - Kinship Atlas"
+expect_saved 'chosen=1'
+expect_saved 'source-years=1861;'
+
 # Discarding the line-up with Alt+D puts everything back as the file has it.
 sleep 0.5
 xdotool key alt+d
 expect_title "Ada Moss (b. 1850) - family.ged - Kinship Atlas"
 wait_for "the saved line-up to be removed" eval '! lineup_has ".*"'
 echo "ok - line-up discarded"
+
+# The sources attached to the records are still saved, each with its own Ada.
+# The one that was added to the line-up followed the elder Ada when she was
+# accepted, and is left attached to her record rather than being lost.
+expect_source 'years=1851;1861;'
+source_has 'person-born=1850' && source_has 'person-born=1904' && source_has 'years=1911;' ||
+  fail "the sources did not outlast the line-up"
+echo "ok - all three sources kept"
 
 kill -0 "$app_pid" 2>/dev/null || fail "the viewer exited unexpectedly"
 if tail -n "+$((dialog_log_lines + 1))" "$work/app.log" | grep -E "CRITICAL|WARNING" >/dev/null; then

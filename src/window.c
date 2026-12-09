@@ -6,11 +6,14 @@
 #include "lineup.h"
 #include "personcell.h"
 #include "session.h"
+#include "source.h"
 
 #define APP_NAME "Kinship Atlas"
 #define MAX_NAMESAKE_LINKS 6
 #define MAX_PLACE_NAMES 3
-#define MAX_LINEUPS_HEIGHT 320
+#define MAX_LINEUPS_HEIGHT 360
+#define MAX_SOURCES_HEIGHT 220
+#define SOURCE_NOTE_CHARS 44
 
 struct _KaWindow {
   GtkWidget *window;
@@ -38,6 +41,9 @@ struct _KaWindow {
   GtkWidget *namesake_label;
   GtkWidget *person_heading;
   GtkWidget *mark_button;
+  struct _Sourcer *person_sources;  /* the selected person's sources */
+  GPtrArray *sourcers;        /* Sourcer*: every button that counts a record's sources */
+  GPtrArray *fits;            /* Fits*: the marks on every card on show */
   GtkWidget *lineups_scroller;
   GtkWidget *lineups_box;
   GHashTable *reopened;       /* KaPerson*: line-ups whose ruled-out cards are on show */
@@ -57,6 +63,7 @@ struct _KaWindow {
   GtkFileChooserNative *chooser;
   KaTree *tree;
   KaLineups *lineups;
+  KaSources *sources;
   char *path;
   KaPerson *selected;
   KaPerson *navigate_to;
@@ -70,6 +77,11 @@ struct _KaWindow {
 static void apply_filter (KaWindow *self);
 static gboolean hover_idle (gpointer user_data);
 static void build_lineups (KaWindow *self, KaPerson *person);
+static void sourcer_set_person (struct _Sourcer *sourcer, KaPerson *person);
+static void refresh_fits (KaWindow *self);
+static void fit_lineups_height (KaWindow *self, int width);
+static void add_class (GtkWidget *widget, const char *name);
+static char *person_text (const KaPerson *person);
 static GtkWidget *left_label (void);
 static GtkWidget *message_label (const char *markup);
 static GtkTreeStore *relatives_store_new (void);
@@ -170,6 +182,17 @@ add_notice (KaWindow *self, GtkMessageType type, const char *text)
                                    : g_strdup (text);
   set_notice (self, type, all);
   g_free (all);
+}
+
+/* The change itself was made, and shows; only the copy on disk is missing. */
+static void
+report_unsaved (KaWindow *self, const GError *error)
+{
+  char *text = g_strdup_printf ("This change could not be saved, so it will be gone the "
+                                "next time the tree is opened. %s",
+                                error != NULL ? error->message : "");
+  set_notice (self, GTK_MESSAGE_ERROR, text);
+  g_free (text);
 }
 
 static void
@@ -454,6 +477,7 @@ show_person (KaWindow *self, KaPerson *person)
   g_free (facts);
   g_free (namesakes);
 
+  sourcer_set_person (self->person_sources, person);
   build_lineups (self, person);
   show_chart (self, person);
   fill_relatives (self, person);
@@ -1023,6 +1047,660 @@ on_namesake_link (GtkLabel *label, const char *uri, gpointer user_data)
   return TRUE;
 }
 
+/* ---- sources ----------------------------------------------------------- */
+
+/* A record's sources are behind a button that counts them. There is one
+ * above the chart for the selected person and one on each card of a line-up,
+ * so that the records lined up can be compared by what backs each of them.
+ * The button opens the record's sources, where one can be attached or
+ * removed.
+ *
+ * A line-up has a button of the same kind for sources of its own: ones about
+ * the uncertain person that cannot be attached to a record until it is known
+ * which record that is. Every card is marked with whether each fits. Once a
+ * record is chosen they go with it, and are listed and counted among that
+ * record's sources for as long as it is the one chosen. */
+typedef enum {
+  SOURCER_PERSON,   /* the selected person's sources, above the chart */
+  SOURCER_CARD,     /* the sources of the record on a card */
+  SOURCER_LINEUP    /* the sources of a line-up itself */
+} SourcerKind;
+
+typedef struct _Sourcer {
+  KaWindow *self;
+  SourcerKind kind;
+  KaPerson *person;      /* the record whose sources these are, or NULL */
+  KaPerson *place;       /* for a line-up's own sources: the uncertain person */
+  GtkWidget *count;      /* the label of the button */
+  GtkWidget *popover;
+  GtkWidget *title;
+  GtkWidget *list;
+  GtkWidget *rows;
+  GtkWidget *empty;
+  GtkWidget *year;
+  GtkWidget *note;
+  GtkWidget *message;
+  GtkWidget *undo;
+  GtkWidget *reveal;     /* the row to scroll to once the list is laid out */
+  int removed_year;      /* the source that "Undo" puts back */
+  char *removed_note;
+  KaPerson *removed_from;
+} Sourcer;
+
+typedef struct {
+  Sourcer *sourcer;
+  GtkWidget *row;
+  int year;
+  char *note;
+  KaPerson *from;        /* the uncertain person of the line-up the source was
+                          * added to, or NULL for one attached to the record */
+} SourceRow;
+
+static void
+source_row_free (gpointer data, GClosure *closure)
+{
+  (void) closure;
+  SourceRow *row = data;
+  g_free (row->note);
+  g_free (row);
+}
+
+static void
+sourcer_free (gpointer data)
+{
+  Sourcer *sourcer = data;
+  g_free (sourcer->removed_note);
+  g_free (sourcer);
+}
+
+static void
+on_sourcer_destroy (GtkWidget *button, gpointer user_data)
+{
+  (void) button;
+  Sourcer *sourcer = user_data;
+  g_ptr_array_remove (sourcer->self->sourcers, sourcer);
+  sourcer->person = NULL;
+  sourcer->place = NULL;
+}
+
+/* The line-up whose own sources these are. It is looked up each time, in
+ * case it has gone since the button was made. */
+static KaLineup *
+sourcer_lineup (const Sourcer *sourcer)
+{
+  return sourcer->kind == SOURCER_LINEUP
+    ? ka_lineups_for_place (sourcer->self->lineups, sourcer->place) : NULL;
+}
+
+/* Whether there is still something to list sources of and add them to. */
+static gboolean
+sourcer_is_live (const Sourcer *sourcer)
+{
+  if (sourcer->kind == SOURCER_LINEUP)
+    return sourcer_lineup (sourcer) != NULL;
+  return sourcer->person != NULL && sourcer->self->sources != NULL;
+}
+
+/* The sources to list (KaHeldSource*): a record's own together with those
+ * that came to it from a line-up it was chosen in, or a line-up's own. Free
+ * with g_ptr_array_unref. */
+static GPtrArray *
+sourcer_sources (const Sourcer *sourcer)
+{
+  KaWindow *self = sourcer->self;
+  if (sourcer->kind != SOURCER_LINEUP)
+    return ka_lineups_sources_of (self->lineups, self->sources, sourcer->person);
+
+  GPtrArray *held = g_ptr_array_new_with_free_func (g_free);
+  KaLineup *lineup = sourcer_lineup (sourcer);
+  for (guint i = 0; lineup != NULL && i < lineup->sources->len; i++)
+    {
+      const KaSource *source = g_ptr_array_index (lineup->sources, i);
+      KaHeldSource *entry = g_new0 (KaHeldSource, 1);
+      entry->year = source->year;
+      entry->note = source->note;
+      entry->lineup = lineup;
+      g_ptr_array_add (held, entry);
+    }
+  return held;
+}
+
+static guint
+sourcer_n_sources (const Sourcer *sourcer)
+{
+  GPtrArray *held = sourcer_sources (sourcer);
+  guint n = held->len;
+  g_ptr_array_unref (held);
+  return n;
+}
+
+static gboolean
+sourcer_has_source (const Sourcer *sourcer, int year, const char *note)
+{
+  GPtrArray *held = sourcer_sources (sourcer);
+  gboolean found = FALSE;
+  for (guint i = 0; i < held->len && !found; i++)
+    {
+      const KaHeldSource *source = g_ptr_array_index (held, i);
+      found = source->year == year && strcmp (source->note, note) == 0;
+    }
+  g_ptr_array_unref (held);
+  return found;
+}
+
+/* The line-up about `from` when its sources are part of this list: the
+ * line-up's own list, or the list of the record chosen in it. */
+static KaLineup *
+sourcer_lineup_from (const Sourcer *sourcer, KaPerson *from)
+{
+  KaLineup *lineup = from != NULL ? ka_lineups_for_place (sourcer->self->lineups, from) : NULL;
+  if (lineup == NULL)
+    return NULL;
+  if (sourcer->kind == SOURCER_LINEUP)
+    return from == sourcer->place ? lineup : NULL;
+  return ka_lineup_get_chosen (lineup) == sourcer->person ? lineup : NULL;
+}
+
+/* Adds a source where `from` says: to the line-up about that person, or to
+ * the record itself. A source that came from a line-up which has since gone,
+ * or changed its choice, goes to the record. */
+static gboolean
+sourcer_add_source (Sourcer *sourcer, KaPerson *from, int year, const char *note,
+                    GError **error)
+{
+  KaWindow *self = sourcer->self;
+  KaLineup *lineup = sourcer_lineup_from (sourcer, from);
+
+  if (lineup != NULL)
+    return ka_lineups_add_source (self->lineups, lineup, year, note, error);
+  if (sourcer->kind == SOURCER_LINEUP)
+    return TRUE;
+  return ka_sources_attach (self->sources, sourcer->person, year, note, error);
+}
+
+/* Takes a source out of the list. A record may have it twice over, attached
+ * to it and come from a line-up, and then loses both. */
+static gboolean
+sourcer_remove_source (Sourcer *sourcer, int year, const char *note, GError **error)
+{
+  KaWindow *self = sourcer->self;
+  if (sourcer->kind == SOURCER_LINEUP)
+    return ka_lineups_remove_source (self->lineups, sourcer_lineup (sourcer), year, note, error);
+
+  gboolean saved = ka_sources_remove (self->sources, sourcer->person, year, note, error);
+  GPtrArray *lineups = ka_lineups_involving (self->lineups, sourcer->person);
+  for (guint i = 0; i < lineups->len; i++)
+    {
+      KaLineup *lineup = g_ptr_array_index (lineups, i);
+      if (ka_lineup_get_chosen (lineup) == sourcer->person &&
+          !ka_lineups_remove_source (self->lineups, lineup, year, note, saved ? error : NULL))
+        saved = FALSE;
+    }
+  g_ptr_array_unref (lineups);
+  return saved;
+}
+
+static void
+sourcer_update_count (Sourcer *sourcer)
+{
+  guint n = sourcer_n_sources (sourcer);
+  char *text;
+
+  if (sourcer->kind == SOURCER_LINEUP)
+    text = g_strdup ("Add a Sourc_e\u2026");
+  else if (sourcer->kind == SOURCER_PERSON)
+    text = g_strdup_printf ("_Sources (%u)", n);
+  else if (n == 0)
+    text = g_strdup ("No _sources");
+  else
+    text = g_strdup_printf ("%u _source%s", n, n == 1 ? "" : "s");
+  gtk_label_set_text_with_mnemonic (GTK_LABEL (sourcer->count), text);
+  g_free (text);
+}
+
+/* Says something under the list: what is wrong with what was typed, or that
+ * a source was removed and can be put back. */
+static void
+sourcer_say (Sourcer *sourcer, const char *text, gboolean undo)
+{
+  gtk_label_set_text (GTK_LABEL (sourcer->message), text != NULL ? text : "");
+  gtk_widget_set_visible (sourcer->message, text != NULL);
+  gtk_widget_set_visible (sourcer->undo, undo);
+  if (!undo)
+    {
+      g_clear_pointer (&sourcer->removed_note, g_free);
+      sourcer->removed_from = NULL;
+    }
+}
+
+static void
+sourcer_show_list (Sourcer *sourcer)
+{
+  gboolean any = sourcer_n_sources (sourcer) > 0;
+  gtk_widget_set_visible (sourcer->list, any);
+  gtk_widget_set_visible (sourcer->empty, !any);
+}
+
+/* A source was attached, added to a line-up or removed. A source of a
+ * line-up is also a source of the record chosen in it and a mark on every
+ * card, so every count and every mark on show is brought up to date. That is
+ * done where they are: the list the change was made in stays open. */
+static void
+sources_changed (KaWindow *self, gboolean saved, GError *error)
+{
+  if (!saved)
+    report_unsaved (self, error);
+  g_clear_error (&error);
+
+  for (guint i = 0; i < self->sourcers->len; i++)
+    sourcer_update_count (g_ptr_array_index (self->sourcers, i));
+  refresh_fits (self);
+}
+
+static void
+on_source_remove_clicked (GtkButton *button, gpointer user_data)
+{
+  (void) button;
+  SourceRow *row = user_data;
+  Sourcer *sourcer = row->sourcer;
+  GError *error = NULL;
+
+  if (!sourcer_is_live (sourcer))
+    return;
+  gboolean saved = sourcer_remove_source (sourcer, row->year, row->note, &error);
+
+  /* The row is in the middle of handling this press, so it is only put out
+   * of sight. The list is made again when it next changes or is opened. */
+  gtk_widget_hide (row->row);
+  sourcer_show_list (sourcer);
+
+  g_free (sourcer->removed_note);
+  sourcer->removed_year = row->year;
+  sourcer->removed_note = g_strdup (row->note);
+  sourcer->removed_from = row->from;
+  char *text = g_strdup_printf ("Removed the source from %d.", row->year);
+  sourcer_say (sourcer, text, TRUE);
+  g_free (text);
+
+  sources_changed (sourcer->self, saved, error);
+  gtk_widget_grab_focus (sourcer->undo);
+}
+
+/* A line of a listed source, wrapped at a fixed width. */
+static GtkWidget *
+source_label (const char *name)
+{
+  GtkWidget *label = left_label ();
+  gtk_label_set_line_wrap_mode (GTK_LABEL (label), PANGO_WRAP_WORD_CHAR);
+  gtk_label_set_width_chars (GTK_LABEL (label), SOURCE_NOTE_CHARS);
+  gtk_label_set_max_width_chars (GTK_LABEL (label), SOURCE_NOTE_CHARS);
+  gtk_widget_set_name (label, name);
+  return label;
+}
+
+static GtkWidget *
+build_source_row (Sourcer *sourcer, const KaHeldSource *source)
+{
+  SourceRow *row = g_new0 (SourceRow, 1);
+  row->sourcer = sourcer;
+  row->year = source->year;
+  row->note = g_strdup (source->note);
+  row->from = source->lineup != NULL ? source->lineup->place->person : NULL;
+  row->row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_name (row->row, "source");
+
+  char *year_markup = g_strdup_printf ("<b>%d</b>", source->year);
+  GtkWidget *year = gtk_label_new (NULL);
+  gtk_label_set_markup (GTK_LABEL (year), year_markup);
+  gtk_widget_set_valign (year, GTK_ALIGN_START);
+  gtk_widget_set_name (year, "source-year");
+  g_free (year_markup);
+
+  /* The note is shown whole, on as many lines as it needs. Every note has
+   * the same fixed width, so that the height of the list can be known before
+   * the list is given its place. */
+  GtkWidget *note = source_label ("source-note");
+  gtk_label_set_text (GTK_LABEL (note), source->note);
+
+  /* Under it, the record the source is attached to: with namesakes lined up
+   * side by side, each source says which of them it sits with. A line-up's
+   * own sources sit with none of them until one is chosen, and then with
+   * that one. */
+  KaPerson *with = sourcer->kind != SOURCER_LINEUP ? sourcer->person
+                                                   : ka_lineup_get_chosen (source->lineup);
+  char *who = with != NULL ? person_text (with) : NULL;
+  char *record_markup = who == NULL
+    ? g_strdup ("<small>In this line-up, not attached to a record</small>")
+    : g_markup_printf_escaped (source->lineup == NULL ? "<small>Attached to %s</small>"
+                               : sourcer->kind == SOURCER_LINEUP
+                               ? "<small>Attached to %s, the record chosen</small>"
+                               : "<small>Attached to %s \u00b7 from the line-up</small>",
+                               who);
+  GtkWidget *record = source_label ("source-record");
+  gtk_label_set_markup (GTK_LABEL (record), record_markup);
+  add_class (record, "dim-label");
+  g_free (record_markup);
+  g_free (who);
+
+  GtkWidget *text = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_pack_start (GTK_BOX (text), note, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (text), record, FALSE, FALSE, 0);
+
+  GtkWidget *remove = gtk_button_new_with_label ("\u2715");
+  gtk_widget_set_name (remove, "source-remove");
+  gtk_widget_set_tooltip_text (remove, "Remove this source from the record");
+  atk_object_set_name (gtk_widget_get_accessible (remove), "Remove this source");
+  gtk_button_set_relief (GTK_BUTTON (remove), GTK_RELIEF_NONE);
+  gtk_widget_set_valign (remove, GTK_ALIGN_START);
+  g_signal_connect_data (remove, "clicked", G_CALLBACK (on_source_remove_clicked), row,
+                         source_row_free, 0);
+
+  gtk_box_pack_start (GTK_BOX (row->row), year, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (row->row), text, FALSE, FALSE, 0);
+  gtk_box_pack_end (GTK_BOX (row->row), remove, FALSE, FALSE, 0);
+  return row->row;
+}
+
+/* Lists the record's sources. The one with `year` and `note`, if any, has
+ * just been attached: a long list is scrolled to show it. */
+static void
+sourcer_fill (Sourcer *sourcer, int year, const char *note)
+{
+  GList *old = gtk_container_get_children (GTK_CONTAINER (sourcer->rows));
+  for (GList *l = old; l != NULL; l = l->next)
+    gtk_widget_destroy (l->data);
+  g_list_free (old);
+  sourcer->reveal = NULL;
+
+  GPtrArray *held = sourcer_sources (sourcer);
+  for (guint i = 0; i < held->len; i++)
+    {
+      const KaHeldSource *source = g_ptr_array_index (held, i);
+      GtkWidget *row = build_source_row (sourcer, source);
+      gtk_box_pack_start (GTK_BOX (sourcer->rows), row, FALSE, FALSE, 0);
+      if (note != NULL && source->year == year && strcmp (source->note, note) == 0)
+        sourcer->reveal = row;
+    }
+  g_ptr_array_unref (held);
+  gtk_widget_show_all (sourcer->rows);
+  sourcer_show_list (sourcer);
+}
+
+/* Where a row is in the list is only known once the list is laid out. */
+static void
+on_source_rows_size_allocate (GtkWidget *rows, GdkRectangle *allocation, gpointer user_data)
+{
+  (void) rows;
+  Sourcer *sourcer = user_data;
+  GtkAllocation row;
+
+  if (sourcer->reveal == NULL)
+    return;
+  gtk_widget_get_allocation (sourcer->reveal, &row);
+  sourcer->reveal = NULL;
+  gtk_adjustment_clamp_page (
+    gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (sourcer->list)),
+    row.y - allocation->y, row.y - allocation->y + row.height);
+}
+
+static void
+sourcer_attach (Sourcer *sourcer)
+{
+  int year = ka_source_parse_year (gtk_entry_get_text (GTK_ENTRY (sourcer->year)));
+  char *note = ka_source_clean_note (gtk_entry_get_text (GTK_ENTRY (sourcer->note)));
+  GError *error = NULL;
+
+  if (!sourcer_is_live (sourcer))
+    {
+      g_free (note);
+      return;
+    }
+
+  if (year == 0)
+    {
+      sourcer_say (sourcer, "Give the year the source dates from as a number, such as 1851.",
+                   FALSE);
+      gtk_widget_grab_focus (sourcer->year);
+    }
+  else if (note == NULL)
+    {
+      sourcer_say (sourcer, "Add a note saying what the source is.", FALSE);
+      gtk_widget_grab_focus (sourcer->note);
+    }
+  else
+    {
+      gboolean added = !sourcer_has_source (sourcer, year, note);
+      gboolean saved = !added || sourcer_add_source (sourcer, sourcer->place, year, note, &error);
+      const char *already = sourcer->kind == SOURCER_LINEUP
+        ? "This line-up already has that source." : "This record already has that source.";
+
+      gtk_entry_set_text (GTK_ENTRY (sourcer->year), "");
+      gtk_entry_set_text (GTK_ENTRY (sourcer->note), "");
+      sourcer_say (sourcer, added ? NULL : already, FALSE);
+      sourcer_fill (sourcer, year, note);
+      sources_changed (sourcer->self, saved, error);
+      gtk_widget_grab_focus (sourcer->year);
+    }
+  g_free (note);
+}
+
+static void
+on_source_attach_clicked (GtkButton *button, gpointer user_data)
+{
+  (void) button;
+  sourcer_attach (user_data);
+}
+
+/* Enter after the year goes on to the note; Enter after both attaches. */
+static void
+on_source_year_activate (GtkEntry *entry, gpointer user_data)
+{
+  Sourcer *sourcer = user_data;
+  char *note = ka_source_clean_note (gtk_entry_get_text (GTK_ENTRY (sourcer->note)));
+
+  if (note == NULL && ka_source_parse_year (gtk_entry_get_text (entry)) != 0)
+    gtk_widget_grab_focus (sourcer->note);
+  else
+    sourcer_attach (sourcer);
+  g_free (note);
+}
+
+static void
+on_source_note_activate (GtkEntry *entry, gpointer user_data)
+{
+  (void) entry;
+  sourcer_attach (user_data);
+}
+
+static void
+on_source_undo_clicked (GtkButton *button, gpointer user_data)
+{
+  (void) button;
+  Sourcer *sourcer = user_data;
+  GError *error = NULL;
+
+  if (!sourcer_is_live (sourcer) || sourcer->removed_note == NULL)
+    return;
+  gboolean saved = sourcer_add_source (sourcer, sourcer->removed_from, sourcer->removed_year,
+                                       sourcer->removed_note, &error);
+  sourcer_fill (sourcer, sourcer->removed_year, sourcer->removed_note);
+  sourcer_say (sourcer, NULL, FALSE);
+  sources_changed (sourcer->self, saved, error);
+  gtk_widget_grab_focus (sourcer->year);
+}
+
+static void
+on_sourcer_show (GtkWidget *popover, gpointer user_data)
+{
+  (void) popover;
+  Sourcer *sourcer = user_data;
+
+  KaPerson *about = sourcer->kind == SOURCER_LINEUP ? sourcer->place : sourcer->person;
+  if (about != NULL)
+    {
+      char *who = person_text (about);
+      char *title = g_markup_printf_escaped (
+        sourcer->kind == SOURCER_LINEUP ? "<b>Sources about the person the tree calls %s</b>"
+                                        : "<b>Sources for %s</b>", who);
+      gtk_label_set_markup (GTK_LABEL (sourcer->title), title);
+      g_free (title);
+      g_free (who);
+    }
+  gtk_entry_set_text (GTK_ENTRY (sourcer->year), "");
+  gtk_entry_set_text (GTK_ENTRY (sourcer->note), "");
+  sourcer_say (sourcer, NULL, FALSE);
+  sourcer_fill (sourcer, 0, NULL);
+  gtk_widget_grab_focus (sourcer->year);
+}
+
+static void
+on_sourcer_closed (GtkPopover *popover, gpointer user_data)
+{
+  (void) popover;
+  sourcer_say (user_data, NULL, FALSE);
+}
+
+/* The button above the chart follows the selected person. */
+static void
+sourcer_set_person (Sourcer *sourcer, KaPerson *person)
+{
+  if (person != sourcer->person)
+    gtk_popover_popdown (GTK_POPOVER (sourcer->popover));
+  sourcer->person = person;
+  sourcer_update_count (sourcer);
+}
+
+static GtkWidget *
+form_label (const char *text, GtkWidget *entry)
+{
+  GtkWidget *label = gtk_label_new_with_mnemonic (text);
+  gtk_label_set_mnemonic_widget (GTK_LABEL (label), entry);
+  return label;
+}
+
+/* `who` is the record whose sources the button is for, or for a line-up's
+ * own sources the uncertain person. */
+static GtkWidget *
+build_sourcer (KaWindow *self, SourcerKind kind, KaPerson *who, Sourcer **made)
+{
+  gboolean lineup = kind == SOURCER_LINEUP;
+  Sourcer *sourcer = g_new0 (Sourcer, 1);
+  sourcer->self = self;
+  sourcer->kind = kind;
+  sourcer->person = lineup ? NULL : who;
+  sourcer->place = lineup ? who : NULL;
+
+  GtkWidget *button = gtk_menu_button_new ();
+  sourcer->count = gtk_label_new (NULL);
+  gtk_label_set_mnemonic_widget (GTK_LABEL (sourcer->count), button);
+  gtk_container_add (GTK_CONTAINER (button), sourcer->count);
+  gtk_widget_set_name (button, lineup ? "lineup-sources"
+                               : kind == SOURCER_CARD ? "candidate-sources" : "person-sources");
+  gtk_widget_set_tooltip_text (button, lineup
+                               ? "Add a source about this person before it is known which "
+                                 "record it belongs to, and see on each card whether its "
+                                 "year fits the record\u2019s birth"
+                               : "See the sources attached to this record, or attach one");
+  g_object_set_data_full (G_OBJECT (button), "ka-sourcer", sourcer, sourcer_free);
+  g_ptr_array_add (self->sourcers, sourcer);
+  g_signal_connect (button, "destroy", G_CALLBACK (on_sourcer_destroy), sourcer);
+
+  sourcer->title = left_label ();
+  gtk_widget_set_name (sourcer->title, "sources-title");
+  gtk_label_set_max_width_chars (GTK_LABEL (sourcer->title), 44);
+
+  sourcer->rows = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_name (sourcer->rows, "sources-list");
+  sourcer->list = gtk_scrolled_window_new (NULL, NULL);
+  GtkScrolledWindow *list = GTK_SCROLLED_WINDOW (sourcer->list);
+  /* The list is shown whole, up to a limit, and scrolls beyond that. */
+  gtk_scrolled_window_set_policy (list, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_propagate_natural_height (list, TRUE);
+  gtk_scrolled_window_set_max_content_height (list, MAX_SOURCES_HEIGHT);
+  gtk_scrolled_window_set_overlay_scrolling (list, FALSE);
+  gtk_container_add (GTK_CONTAINER (list), sourcer->rows);
+  g_signal_connect (sourcer->rows, "size-allocate", G_CALLBACK (on_source_rows_size_allocate),
+                    sourcer);
+  /* Tabbing to a source that is out of sight brings it into view. */
+  gtk_container_set_focus_vadjustment (GTK_CONTAINER (sourcer->rows),
+                                       gtk_scrolled_window_get_vadjustment (list));
+  gtk_widget_set_no_show_all (sourcer->list, TRUE);
+
+  sourcer->empty = left_label ();
+  gtk_label_set_text (GTK_LABEL (sourcer->empty), lineup
+                      ? "No sources have been added to this line-up yet. The year of one "
+                        "added here is checked against the birth of the record on each "
+                        "card, and it goes with the record that is chosen."
+                      : "No sources are attached to this record yet.");
+  gtk_label_set_max_width_chars (GTK_LABEL (sourcer->empty), SOURCE_NOTE_CHARS);
+  gtk_widget_set_name (sourcer->empty, "sources-empty");
+  add_class (sourcer->empty, "dim-label");
+  gtk_widget_set_no_show_all (sourcer->empty, TRUE);
+
+  sourcer->year = gtk_entry_new ();
+  gtk_widget_set_name (sourcer->year, "source-year-entry");
+  gtk_entry_set_width_chars (GTK_ENTRY (sourcer->year), 5);
+  gtk_entry_set_max_width_chars (GTK_ENTRY (sourcer->year), 5);
+  gtk_entry_set_input_purpose (GTK_ENTRY (sourcer->year), GTK_INPUT_PURPOSE_DIGITS);
+  gtk_widget_set_tooltip_text (sourcer->year, "The year the source dates from, such as 1851");
+  g_signal_connect (sourcer->year, "activate", G_CALLBACK (on_source_year_activate), sourcer);
+
+  sourcer->note = gtk_entry_new ();
+  gtk_widget_set_name (sourcer->note, "source-note-entry");
+  gtk_entry_set_width_chars (GTK_ENTRY (sourcer->note), 24);
+  gtk_widget_set_tooltip_text (sourcer->note, "What the source is, and what it says");
+  g_signal_connect (sourcer->note, "activate", G_CALLBACK (on_source_note_activate), sourcer);
+
+  GtkWidget *attach = gtk_button_new_with_label (lineup ? "Add" : "Attach");
+  gtk_widget_set_name (attach, "source-attach");
+  gtk_widget_set_tooltip_text (attach, lineup
+                               ? "Add a source with this year and note to the line-up"
+                               : "Attach a source with this year and note to the record");
+  g_signal_connect (attach, "clicked", G_CALLBACK (on_source_attach_clicked), sourcer);
+
+  GtkWidget *form = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_box_pack_start (GTK_BOX (form), form_label ("_Year", sourcer->year), FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (form), sourcer->year, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (form), form_label ("_Note", sourcer->note), FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (form), sourcer->note, TRUE, TRUE, 0);
+  gtk_box_pack_start (GTK_BOX (form), attach, FALSE, FALSE, 0);
+
+  sourcer->message = left_label ();
+  gtk_widget_set_name (sourcer->message, "sources-message");
+  gtk_label_set_max_width_chars (GTK_LABEL (sourcer->message), 36);
+  gtk_widget_set_no_show_all (sourcer->message, TRUE);
+  sourcer->undo = gtk_button_new_with_label ("Undo");
+  gtk_widget_set_name (sourcer->undo, "sources-undo");
+  gtk_widget_set_tooltip_text (sourcer->undo, "Put the removed source back");
+  gtk_widget_set_no_show_all (sourcer->undo, TRUE);
+  g_signal_connect (sourcer->undo, "clicked", G_CALLBACK (on_source_undo_clicked), sourcer);
+
+  GtkWidget *said = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_pack_start (GTK_BOX (said), sourcer->message, TRUE, TRUE, 0);
+  gtk_box_pack_end (GTK_BOX (said), sourcer->undo, FALSE, FALSE, 0);
+
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
+  g_object_set (box, "margin", 10, NULL);
+  gtk_box_pack_start (GTK_BOX (box), sourcer->title, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), sourcer->list, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), sourcer->empty, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), form, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), said, FALSE, FALSE, 0);
+  gtk_widget_show_all (box);
+
+  sourcer->popover = gtk_popover_new (button);
+  gtk_widget_set_name (sourcer->popover, "sources");
+  gtk_container_add (GTK_CONTAINER (sourcer->popover), box);
+  g_signal_connect (sourcer->popover, "show", G_CALLBACK (on_sourcer_show), sourcer);
+  g_signal_connect (sourcer->popover, "closed", G_CALLBACK (on_sourcer_closed), sourcer);
+  gtk_menu_button_set_popover (GTK_MENU_BUTTON (button), sourcer->popover);
+
+  sourcer_update_count (sourcer);
+  if (made != NULL)
+    *made = sourcer;
+  return button;
+}
+
 /* ---- uncertain people -------------------------------------------------- */
 
 /* A person marked as uncertain gets a line-up: the records that might be that
@@ -1049,7 +1727,10 @@ install_style (void)
     ".ka-card.ruled-out .ka-fact { opacity: 0.55; }"
     ".ka-card button { padding: 2px 8px; }"
     "button#lineup-ruled-out { padding: 2px 6px; margin-bottom: 4px; }"
-    ".ka-card button#candidate-remove { padding: 0 5px; min-height: 20px; min-width: 16px; }",
+    ".ka-card button#candidate-remove { padding: 0 5px; min-height: 20px; min-width: 16px; }"
+    "button#source-remove { padding: 0 5px; min-height: 20px; min-width: 16px; }"
+    /* A list of one short source is no taller than that source. */
+    "popover#sources scrollbar.vertical slider { min-height: 10px; }",
     -1, NULL);
   gtk_style_context_add_provider_for_screen (gdk_screen_get_default (),
                                              GTK_STYLE_PROVIDER (provider),
@@ -1179,13 +1860,7 @@ lineup_changed (KaWindow *self, KaPerson *place, KaPerson *occupant_before, gboo
   KaPerson *show = self->selected == occupant_before ? occupant : self->selected;
 
   if (!saved)
-    {
-      char *text = g_strdup_printf ("This change could not be saved, so it will be gone the "
-                                    "next time the tree is opened. %s",
-                                    error != NULL ? error->message : "");
-      set_notice (self, GTK_MESSAGE_ERROR, text);
-      g_free (text);
-    }
+    report_unsaved (self, error);
   g_clear_error (&error);
 
   refresh_people (self);
@@ -1320,7 +1995,8 @@ on_discard_clicked (GtkButton *button, gpointer user_data)
   if (lineup == NULL)
     return;
   KaPerson *before = ka_lineup_get_occupant (lineup);
-  gboolean saved = ka_lineups_discard (action->self->lineups, lineup, &error);
+  gboolean saved = ka_lineups_discard (action->self->lineups, lineup, action->self->sources,
+                                       &error);
   g_hash_table_remove (action->self->reopened, action->place);
   lineup_changed (action->self, action->place, before, saved, error);
 }
@@ -1452,6 +2128,109 @@ build_viewer (KaWindow *self, KaLineup *lineup, guint index)
   return button;
 }
 
+/* The marks on one card: for each source of the line-up, whether its year
+ * fits the birth of the card's record. */
+typedef struct {
+  KaWindow *self;
+  KaPerson *place;
+  KaLineupRecord *record;   /* compared, never read: it may no longer exist */
+  guint index;
+  GtkWidget *box;
+} Fits;
+
+static void
+on_fits_destroy (GtkWidget *box, gpointer user_data)
+{
+  (void) box;
+  Fits *fits = user_data;
+  g_ptr_array_remove (fits->self->fits, fits);
+}
+
+static void
+fill_fits (Fits *fits)
+{
+  KaLineup *lineup = ka_lineups_for_place (fits->self->lineups, fits->place);
+  GList *old = gtk_container_get_children (GTK_CONTAINER (fits->box));
+  for (GList *l = old; l != NULL; l = l->next)
+    gtk_widget_destroy (l->data);
+  g_list_free (old);
+
+  guint n = 0;
+  if (lineup != NULL && fits->index < lineup->candidates->len &&
+      g_ptr_array_index (lineup->candidates, fits->index) == fits->record)
+    n = lineup->sources->len;
+
+  char *born = n > 0 ? ka_lineup_get_birth (lineup, fits->index) : NULL;
+  for (guint i = 0; i < n; i++)
+    {
+      const KaSource *source = g_ptr_array_index (lineup->sources, i);
+      char *text = NULL;
+
+      switch (ka_lineup_source_fits (lineup, fits->index, source->year))
+        {
+        case KA_FIT_YES:
+          text = g_strdup_printf ("\u2713 %d fits: born %s", source->year, born);
+          break;
+        case KA_FIT_NO:
+          text = g_strdup_printf ("\u2717 %d does not fit: born %s", source->year, born);
+          break;
+        case KA_FIT_MAYBE:
+          text = g_strdup_printf ("? %d may fit: born %s", source->year, born);
+          break;
+        case KA_FIT_UNKNOWN:
+          text = g_strdup_printf ("? %d cannot be checked: no birth year", source->year);
+          break;
+        }
+
+      char *markup = g_markup_printf_escaped ("<small>%s</small>", text);
+      char *about = g_strdup_printf ("%d \u00b7 %s", source->year, source->note);
+      GtkWidget *label = gtk_label_new (NULL);
+      gtk_label_set_markup (GTK_LABEL (label), markup);
+      gtk_label_set_xalign (GTK_LABEL (label), 0.0f);
+      gtk_label_set_line_wrap (GTK_LABEL (label), TRUE);
+      gtk_label_set_max_width_chars (GTK_LABEL (label), 24);
+      gtk_widget_set_name (label, "candidate-fit");
+      gtk_widget_set_tooltip_text (label, about);
+      gtk_box_pack_start (GTK_BOX (fits->box), label, FALSE, FALSE, 0);
+      gtk_widget_show (label);
+      g_free (about);
+      g_free (markup);
+      g_free (text);
+    }
+  g_free (born);
+  gtk_widget_set_visible (fits->box, n > 0);
+}
+
+static void
+refresh_fits (KaWindow *self)
+{
+  for (guint i = 0; i < self->fits->len; i++)
+    fill_fits (g_ptr_array_index (self->fits, i));
+  /* The cards have grown or shrunk where they stand, and the line-ups with
+   * them. */
+  if (self->fits->len > 0)
+    fit_lineups_height (self, gtk_widget_get_allocated_width (self->lineups_box));
+}
+
+static GtkWidget *
+build_fits (KaWindow *self, KaLineup *lineup, guint index)
+{
+  Fits *fits = g_new0 (Fits, 1);
+  fits->self = self;
+  fits->place = lineup->place->person;
+  fits->record = g_ptr_array_index (lineup->candidates, index);
+  fits->index = index;
+  fits->box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_name (fits->box, "candidate-fits");
+  /* A card with no marks is exactly as tall as it was without them. */
+  gtk_widget_set_no_show_all (fits->box, TRUE);
+  g_object_set_data_full (G_OBJECT (fits->box), "ka-fits", fits, g_free);
+  g_ptr_array_add (self->fits, fits);
+  g_signal_connect (fits->box, "destroy", G_CALLBACK (on_fits_destroy), fits);
+  fill_fits (fits);
+  return fits->box;
+}
+
 static GtkWidget *
 card_label (const char *name, const char *markup, gboolean fact)
 {
@@ -1468,7 +2247,8 @@ card_label (const char *name, const char *markup, gboolean fact)
 }
 
 /* One record in a line-up: its name, birth year and record ID, where it
- * stands, and the buttons to choose it or take it out. */
+ * stands, how many sources it has, whether the line-up's own sources fit
+ * its birth, and the buttons to choose it or take it out. */
 static GtkWidget *
 build_card (KaWindow *self, KaLineup *lineup, guint index, GtkWidget **choose_button)
 {
@@ -1558,12 +2338,25 @@ build_card (KaWindow *self, KaLineup *lineup, guint index, GtkWidget **choose_bu
   gtk_box_pack_start (GTK_BOX (top), name_label, TRUE, TRUE, 0);
   gtk_box_pack_end (GTK_BOX (top), remove, FALSE, FALSE, 0);
 
+  /* How many sources the record has goes beside its year and ID, where it
+   * can be read across the cards without making them any taller or wider. */
+  GtkWidget *facts = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  gtk_box_pack_start (GTK_BOX (facts), card_label ("candidate-year", year_markup, TRUE),
+                      FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (facts), card_label ("candidate-record", id_markup, TRUE),
+                      FALSE, FALSE, 0);
+  GtkWidget *middle = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_box_pack_start (GTK_BOX (middle), facts, TRUE, TRUE, 0);
+  if (person != NULL)
+    {
+      GtkWidget *sources = build_sourcer (self, SOURCER_CARD, person, NULL);
+      gtk_widget_set_valign (sources, GTK_ALIGN_CENTER);
+      gtk_box_pack_end (GTK_BOX (middle), sources, FALSE, FALSE, 0);
+    }
+
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
   gtk_box_pack_start (GTK_BOX (box), top, FALSE, FALSE, 0);
-  gtk_box_pack_start (GTK_BOX (box), card_label ("candidate-year", year_markup, TRUE),
-                      FALSE, FALSE, 0);
-  gtk_box_pack_start (GTK_BOX (box), card_label ("candidate-record", id_markup, TRUE),
-                      FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), middle, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (box), status_label, FALSE, FALSE, 0);
   if (obstacle != NULL)
     {
@@ -1577,6 +2370,7 @@ build_card (KaWindow *self, KaLineup *lineup, guint index, GtkWidget **choose_bu
       g_free (reason);
       g_free (relation);
     }
+  gtk_box_pack_start (GTK_BOX (box), build_fits (self, lineup, index), FALSE, FALSE, 0);
   /* At the foot of the card, so that the buttons of cards with more or less
    * to say are level with each other. */
   gtk_box_pack_end (GTK_BOX (box), buttons, FALSE, FALSE, 0);
@@ -1959,7 +2753,9 @@ build_lineup (KaWindow *self, KaLineup *lineup)
   GtkWidget *discard = gtk_button_new_with_mnemonic ("_Discard Line-up");
   gtk_widget_set_name (discard, "lineup-discard");
   gtk_widget_set_tooltip_text (discard, "Remove the uncertain mark and this line-up, and "
-                                        "show the tree as the file has it");
+                                        "show the tree as the file has it. Sources added "
+                                        "to the line-up are kept, attached to the record "
+                                        "chosen or else to this person\u2019s own record");
   connect_action (discard, G_CALLBACK (on_discard_clicked), self, lineup, G_MAXUINT);
 
   GtkWidget *actions = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
@@ -1967,11 +2763,21 @@ build_lineup (KaWindow *self, KaLineup *lineup)
   gtk_box_pack_start (GTK_BOX (actions), undo, FALSE, FALSE, 0);
   gtk_box_pack_end (GTK_BOX (actions), discard, FALSE, FALSE, 0);
 
+  /* Beside the description of the uncertain person: a source about that
+   * person, for the cards to be checked against. There it adds nothing to
+   * the height of a line-up whose description runs to two lines. */
+  GtkWidget *sources = build_sourcer (self, SOURCER_LINEUP, place, NULL);
+  gtk_widget_set_valign (sources, GTK_ALIGN_START);
+  gtk_widget_set_valign (where, GTK_ALIGN_START);
+  GtkWidget *about = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_box_pack_start (GTK_BOX (about), where, TRUE, TRUE, 0);
+  gtk_box_pack_start (GTK_BOX (about), sources, FALSE, FALSE, 0);
+
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
   gtk_widget_set_name (box, name);
   add_class (box, "ka-lineup");
   gtk_box_pack_start (GTK_BOX (box), title, FALSE, FALSE, 0);
-  gtk_box_pack_start (GTK_BOX (box), where, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (box), about, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (box), scroller, FALSE, FALSE, 0);
   if (fold != NULL)
     gtk_box_pack_start (GTK_BOX (box), fold, FALSE, FALSE, 0);
@@ -1991,16 +2797,22 @@ build_lineup (KaWindow *self, KaLineup *lineup)
  * depends on how their text wraps, which is only known once they have a
  * width. */
 static void
-on_lineups_size_allocate (GtkWidget *box, GdkRectangle *allocation, gpointer user_data)
+fit_lineups_height (KaWindow *self, int width)
 {
-  KaWindow *self = user_data;
   GtkScrolledWindow *scroller = GTK_SCROLLED_WINDOW (self->lineups_scroller);
   int height;
 
-  gtk_widget_get_preferred_height_for_width (box, allocation->width, NULL, &height);
+  gtk_widget_get_preferred_height_for_width (self->lineups_box, width, NULL, &height);
   height = MIN (height, MAX_LINEUPS_HEIGHT);
   if (height != gtk_scrolled_window_get_min_content_height (scroller))
     gtk_scrolled_window_set_min_content_height (scroller, height);
+}
+
+static void
+on_lineups_size_allocate (GtkWidget *box, GdkRectangle *allocation, gpointer user_data)
+{
+  (void) box;
+  fit_lineups_height (user_data, allocation->width);
 }
 
 /* Shows the line-ups `person` appears in, and offers to mark them as
@@ -2038,17 +2850,20 @@ install_tree (KaWindow *self, KaTree *tree, const char *path)
   ka_chart_set_person (self->chart, NULL);
   fill_relatives (self, NULL);
   build_lineups (self, NULL);
+  sourcer_set_person (self->person_sources, NULL);
   g_hash_table_remove_all (self->reopened);
   clear_people (self);
   g_strfreev (self->terms);
   self->terms = NULL;
 
   ka_lineups_free (self->lineups);
+  ka_sources_free (self->sources);
   ka_tree_free (self->tree);
   self->tree = tree;
   g_free (self->path);
   self->path = g_strdup (path);
   self->lineups = ka_lineups_open (tree, path);
+  self->sources = ka_sources_open (tree, path);
 
   gtk_entry_set_text (GTK_ENTRY (self->search), "");
   fill_people (self);
@@ -2096,6 +2911,18 @@ install_tree (KaWindow *self, KaTree *tree, const char *path)
                     "It has been kept, but is not shown.")
         : g_strdup_printf ("%u saved line-ups are about people who could not be found in this "
                            "tree. They have been kept, but are not shown.", unmatched);
+      add_notice (self, GTK_MESSAGE_WARNING, text);
+      g_free (text);
+    }
+
+  guint adrift = ka_sources_get_unmatched (self->sources);
+  if (adrift > 0)
+    {
+      char *text = adrift == 1
+        ? g_strdup ("A saved source is attached to a record that could not be found in this "
+                    "tree. It has been kept, but is not shown.")
+        : g_strdup_printf ("%u saved sources are attached to records that could not be found "
+                           "in this tree. They have been kept, but are not shown.", adrift);
       add_notice (self, GTK_MESSAGE_WARNING, text);
       g_free (text);
     }
@@ -2369,8 +3196,14 @@ build_person_pane (KaWindow *self)
   gtk_box_pack_start (GTK_BOX (facts), self->name_label, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (facts), self->facts_label, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (facts), self->namesake_label, FALSE, FALSE, 0);
+  GtkWidget *buttons = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_valign (buttons, GTK_ALIGN_START);
+  gtk_box_pack_start (GTK_BOX (buttons), self->mark_button, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (buttons), build_sourcer (self, SOURCER_PERSON, NULL, &self->person_sources),
+                      FALSE, FALSE, 0);
+
   gtk_box_pack_start (GTK_BOX (top), facts, TRUE, TRUE, 0);
-  gtk_box_pack_start (GTK_BOX (top), self->mark_button, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (top), buttons, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (heading), top, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (heading), self->lineups_scroller, FALSE, FALSE, 0);
 
@@ -2472,7 +3305,10 @@ ka_window_free (gpointer data)
   g_hash_table_unref (self->rows);
   g_hash_table_unref (self->reopened);
   g_strfreev (self->terms);
+  g_ptr_array_unref (self->sourcers);
+  g_ptr_array_unref (self->fits);
   ka_lineups_free (self->lineups);
+  ka_sources_free (self->sources);
   ka_tree_free (self->tree);
   g_free (self->path);
   g_free (self->notice);
@@ -2490,6 +3326,8 @@ ka_window_new (GtkApplication *application)
   KaWindow *self = g_new0 (KaWindow, 1);
   self->rows = g_hash_table_new (NULL, NULL);
   self->reopened = g_hash_table_new (NULL, NULL);
+  self->sourcers = g_ptr_array_new ();
+  self->fits = g_ptr_array_new ();
   install_style ();
 
   self->window = g_object_new (GTK_TYPE_APPLICATION_WINDOW, "application", application, NULL);

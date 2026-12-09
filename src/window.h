@@ -54,7 +54,21 @@ KaChart *ka_window_get_chart (KaWindow *self);
  * record ID. Once a record is chosen the other cards are hidden, and named
  * on the "lineup-ruled-out" button that shows them again. A card's
  * "candidate-relatives" button has a popover holding a
- * "relatives-list" with the columns of the relatives model. */
+ * "relatives-list" with the columns of the relatives model.
+ *
+ * The "person-sources" button counts the selected person's sources, and the
+ * "candidate-sources" button on a card counts that record's. The popover of
+ * either holds a "sources-list" with a row per source ("source-year",
+ * "source-note", the "source-record" it is attached to and a "source-remove"
+ * button), or else "sources-empty"; a
+ * "source-year-entry", a "source-note-entry" and a "source-attach" button;
+ * and a "sources-message" with, after a removal, a "sources-undo" button.
+ *
+ * A line-up's "lineup-sources" button has the same popover for the sources
+ * of the line-up itself. Each card then has a "candidate-fits" box with a
+ * "candidate-fit" label per source, saying whether its year fits the birth
+ * of the card's record. Once a record is chosen, the line-up's sources are
+ * counted and listed among that record's own. */
 GtkWidget *ka_window_get_person_heading (KaWindow *self);
 /* The notice currently shown above the tree, or NULL. */
 const char *ka_window_get_notice (KaWindow *self);

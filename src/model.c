@@ -43,9 +43,8 @@ has_word_prefix (const char *text, const char *word)
          (text[n] == '\0' || text[n] == '.' || g_ascii_isspace (text[n]));
 }
 
-/* "1850", "c. 1850", "before 1850"; NULL when the date has no year. */
-static char *
-date_short (const char *date)
+char *
+ka_date_short (const char *date)
 {
   int year = ka_date_year (date);
   if (year == 0)
@@ -63,6 +62,52 @@ date_short (const char *date)
       has_word_prefix (date, "FROM") || has_word_prefix (date, "TO"))
     return g_strdup_printf ("c. %d", year);
   return g_strdup_printf ("%d", year);
+}
+
+void
+ka_date_year_bounds (const char *date, int *earliest, int *latest)
+{
+  int first = ka_date_year (date);
+  int last = first;
+
+  *earliest = *latest = 0;
+  if (first == 0)
+    return;
+
+  /* The last year written: the end of "BET 1850 AND 1855". */
+  for (const char *p = date; *p != '\0';)
+    {
+      if (!g_ascii_isdigit (*p))
+        {
+          p++;
+          continue;
+        }
+      const char *start = p;
+      int value = 0;
+      while (g_ascii_isdigit (*p))
+        {
+          if (value < 100000)
+            value = value * 10 + (*p - '0');
+          p++;
+        }
+      if (p - start == 3 || p - start == 4)
+        last = value;
+    }
+
+  while (g_ascii_isspace (*date))
+    date++;
+  if (has_word_prefix (date, "BEF") || has_word_prefix (date, "TO"))
+    *latest = last;
+  else if (has_word_prefix (date, "AFT"))
+    *earliest = first;
+  else if (has_word_prefix (date, "BET") || has_word_prefix (date, "FROM"))
+    {
+      *earliest = MIN (first, last);
+      /* "FROM 1850", with no end, is open like "AFT 1850". */
+      *latest = last != first ? MAX (first, last) : 0;
+    }
+  else
+    *earliest = *latest = first;
 }
 
 char *
@@ -110,8 +155,8 @@ ka_date_long (const char *date)
 char *
 ka_person_lifespan (const KaPerson *person)
 {
-  char *birth = date_short (person->birth_date);
-  char *death = date_short (person->death_date);
+  char *birth = ka_date_short (person->birth_date);
+  char *death = ka_date_short (person->death_date);
   char *result = NULL;
 
   if (birth != NULL && death != NULL)
@@ -930,4 +975,27 @@ ka_tree_load_file (const char *path, GError **error)
   KaTree *tree = ka_tree_parse (data, length, error);
   g_free (data);
   return tree;
+}
+
+char *
+ka_tree_notes_file (const char *tree_path, const char *kind)
+{
+  char *absolute = g_canonicalize_filename (tree_path, NULL);
+  char *base = g_path_get_basename (absolute);
+  char *hash = g_compute_checksum_for_string (G_CHECKSUM_SHA256, absolute, -1);
+
+  /* The tree's own name makes the file recognisable; the hash of its full
+   * path keeps two trees with the same name apart. */
+  for (char *p = base; *p != '\0'; p++)
+    if (!g_ascii_isalnum (*p) && *p != '.' && *p != '-')
+      *p = '_';
+  hash[16] = '\0';
+
+  char *name = g_strdup_printf ("%s-%s.ini", base, hash);
+  char *file = g_build_filename (g_get_user_data_dir (), "kinship-atlas", kind, name, NULL);
+  g_free (name);
+  g_free (hash);
+  g_free (base);
+  g_free (absolute);
+  return file;
 }

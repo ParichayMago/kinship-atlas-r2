@@ -50,6 +50,7 @@ lineup_free (gpointer data)
   KaLineup *lineup = data;
   record_free (lineup->place);
   g_ptr_array_unref (lineup->candidates);
+  g_ptr_array_unref (lineup->sources);
   g_free (lineup);
 }
 
@@ -59,6 +60,7 @@ lineup_new (KaLineupRecord *place)
   KaLineup *lineup = g_new0 (KaLineup, 1);
   lineup->place = place;
   lineup->candidates = g_ptr_array_new_with_free_func (record_free);
+  lineup->sources = ka_source_list_new ();
   lineup->chosen = -1;
   return lineup;
 }
@@ -96,6 +98,27 @@ ka_lineup_get_obstacle (const KaLineup *lineup, guint index)
   if (place == NULL || person == NULL || person == place)
     return NULL;
   return ka_place_lineage (place, person);
+}
+
+static const char *
+candidate_birth (const KaLineup *lineup, guint index)
+{
+  const KaLineupRecord *record = g_ptr_array_index (lineup->candidates, index);
+  return record->person != NULL ? record->person->birth_date : record->birth;
+}
+
+KaFit
+ka_lineup_source_fits (const KaLineup *lineup, guint index, int year)
+{
+  g_return_val_if_fail (index < lineup->candidates->len, KA_FIT_UNKNOWN);
+  return ka_source_fits_birth (year, candidate_birth (lineup, index));
+}
+
+char *
+ka_lineup_get_birth (const KaLineup *lineup, guint index)
+{
+  g_return_val_if_fail (index < lineup->candidates->len, NULL);
+  return ka_date_short (candidate_birth (lineup, index));
 }
 
 KaPerson *
@@ -194,24 +217,7 @@ restore_choices (KaLineups *lineups)
 char *
 ka_lineups_file (const char *tree_path)
 {
-  char *absolute = g_canonicalize_filename (tree_path, NULL);
-  char *base = g_path_get_basename (absolute);
-  char *hash = g_compute_checksum_for_string (G_CHECKSUM_SHA256, absolute, -1);
-
-  /* The tree's own name makes the file recognisable; the hash of its full
-   * path keeps two trees with the same name apart. */
-  for (char *p = base; *p != '\0'; p++)
-    if (!g_ascii_isalnum (*p) && *p != '.' && *p != '-')
-      *p = '_';
-  hash[16] = '\0';
-
-  char *name = g_strdup_printf ("%s-%s.ini", base, hash);
-  char *file = g_build_filename (g_get_user_data_dir (), "kinship-atlas", "lineups", name, NULL);
-  g_free (name);
-  g_free (hash);
-  g_free (base);
-  g_free (absolute);
-  return file;
+  return ka_tree_notes_file (tree_path, "lineups");
 }
 
 static void
@@ -264,6 +270,22 @@ save (KaLineups *lineups, GError **error)
       set_string_list (keys, group, "candidate-born", births);
       /* Counted from one, so that the file reads naturally; 0 is undecided. */
       g_key_file_set_integer (keys, group, "chosen", lineup->chosen + 1);
+
+      if (lineup->sources->len > 0)
+        {
+          GPtrArray *years = g_ptr_array_new_with_free_func (g_free);
+          GPtrArray *notes = g_ptr_array_new ();
+          for (guint j = 0; j < lineup->sources->len; j++)
+            {
+              const KaSource *source = g_ptr_array_index (lineup->sources, j);
+              g_ptr_array_add (years, g_strdup_printf ("%d", source->year));
+              g_ptr_array_add (notes, source->note);
+            }
+          set_string_list (keys, group, "source-years", years);
+          set_string_list (keys, group, "source-notes", notes);
+          g_ptr_array_unref (years);
+          g_ptr_array_unref (notes);
+        }
 
       g_ptr_array_unref (ids);
       g_ptr_array_unref (names);
@@ -363,6 +385,20 @@ lineup_read (KaLineups *lineups, GKeyFile *keys, const char *group)
       g_ptr_array_add (lineup->candidates, record);
     }
 
+  gsize n_years = 0, n_notes = 0;
+  char **years = g_key_file_get_string_list (keys, group, "source-years", &n_years, NULL);
+  char **notes = g_key_file_get_string_list (keys, group, "source-notes", &n_notes, NULL);
+  for (gsize i = 0; i < n_years && i < n_notes; i++)
+    {
+      int year = ka_source_parse_year (years[i]);
+      char *note = ka_source_clean_note (notes[i]);
+      if (year != 0 && note != NULL)
+        ka_source_list_add (lineup->sources, year, note);
+      g_free (note);
+    }
+
+  g_strfreev (years);
+  g_strfreev (notes);
   g_strfreev (ids);
   g_strfreev (names);
   g_strfreev (births);
@@ -472,6 +508,49 @@ ka_lineups_involving (KaLineups *lineups, KaPerson *person)
   return found;
 }
 
+static void
+hold (GPtrArray *held, const KaSource *source, KaLineup *lineup)
+{
+  /* It goes after the others of its year, unless it is already there. */
+  guint at = held->len;
+  for (guint i = 0; i < held->len; i++)
+    {
+      const KaHeldSource *other = g_ptr_array_index (held, i);
+      if (other->year == source->year && strcmp (other->note, source->note) == 0)
+        return;
+      if (other->year > source->year && at == held->len)
+        at = i;
+    }
+
+  KaHeldSource *entry = g_new0 (KaHeldSource, 1);
+  entry->year = source->year;
+  entry->note = source->note;
+  entry->lineup = lineup;
+  g_ptr_array_insert (held, (int) at, entry);
+}
+
+GPtrArray *
+ka_lineups_sources_of (KaLineups *lineups, KaSources *sources, const KaPerson *person)
+{
+  GPtrArray *held = g_ptr_array_new_with_free_func (g_free);
+  if (person == NULL)
+    return held;
+
+  guint n = sources != NULL ? ka_sources_count (sources, person) : 0;
+  for (guint i = 0; i < n; i++)
+    hold (held, ka_sources_get (sources, person, i), NULL);
+
+  for (guint i = 0; lineups != NULL && i < lineups->lineups->len; i++)
+    {
+      KaLineup *lineup = g_ptr_array_index (lineups->lineups, i);
+      if (lineup->place->person == NULL || ka_lineup_get_chosen (lineup) != person)
+        continue;
+      for (guint j = 0; j < lineup->sources->len; j++)
+        hold (held, g_ptr_array_index (lineup->sources, j), lineup);
+    }
+  return held;
+}
+
 GPtrArray *
 ka_lineups_relatives (KaLineups *lineups, KaLineup *lineup, guint index)
 {
@@ -574,8 +653,50 @@ ka_lineups_choose (KaLineups *lineups, KaLineup *lineup, int index, GError **err
 }
 
 gboolean
-ka_lineups_discard (KaLineups *lineups, KaLineup *lineup, GError **error)
+ka_lineups_add_source (KaLineups *lineups, KaLineup *lineup, int year, const char *note,
+                       GError **error)
 {
+  g_return_val_if_fail (year >= 1 && year <= KA_SOURCE_MAX_YEAR, TRUE);
+  char *clean = ka_source_clean_note (note);
+  g_return_val_if_fail (clean != NULL, TRUE);
+
+  gboolean added = ka_source_list_add (lineup->sources, year, clean);
+  g_free (clean);
+  return added ? save (lineups, error) : TRUE;
+}
+
+gboolean
+ka_lineups_remove_source (KaLineups *lineups, KaLineup *lineup, int year, const char *note,
+                          GError **error)
+{
+  int index = note != NULL ? ka_source_list_find (lineup->sources, year, note) : -1;
+  if (index < 0)
+    return TRUE;
+  g_ptr_array_remove_index (lineup->sources, (guint) index);
+  return save (lineups, error);
+}
+
+gboolean
+ka_lineups_discard (KaLineups *lineups, KaLineup *lineup, KaSources *keep, GError **error)
+{
+  KaPerson *chosen = ka_lineup_get_chosen (lineup);
+  KaPerson *keeper = chosen != NULL ? chosen : lineup->place->person;
+  GError *problem = NULL;
+
+  /* The first failure is the one reported; the rest is still done. */
+  for (guint i = 0; keep != NULL && keeper != NULL && i < lineup->sources->len; i++)
+    {
+      const KaSource *source = g_ptr_array_index (lineup->sources, i);
+      ka_sources_attach (keep, keeper, source->year, source->note,
+                         problem == NULL ? &problem : NULL);
+    }
+
   g_ptr_array_remove (lineups->lineups, lineup);
-  return changed (lineups, error);
+  gboolean saved = changed (lineups, problem == NULL ? &problem : NULL);
+  if (problem != NULL)
+    {
+      g_propagate_error (error, problem);
+      return FALSE;
+    }
+  return saved;
 }
